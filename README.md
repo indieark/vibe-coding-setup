@@ -17,7 +17,7 @@
 
 </div>
 
-> 本 README 是项目首页。详细流程、维护规则和路线图从 [文档中心](docs/README.md) 进；AI 协作规则在 [.agent/rules/](.agent/rules/documentation-governance.md)（[PAT / Secret 治理](.agent/rules/pat-secret-governance.md)、[文档治理](.agent/rules/documentation-governance.md)），接手上下文在 [.ai_memory/](.ai_memory/1_project_context.md)，它不是用户手册也不是规则源。
+> 本 README 是项目首页。详细流程、维护规则和路线图从 [文档中心](docs/README.md) 进，实施记录见[计划索引](plans/README.md)；AI 协作规则在 [.agent/rules/](.agent/rules/documentation-governance.md)（[PAT / Secret 治理](.agent/rules/pat-secret-governance.md)、[文档治理](.agent/rules/documentation-governance.md)），接手上下文在 [.ai_memory/](.ai_memory/1_project_context.md)，它不是用户手册也不是规则源。
 
 ---
 
