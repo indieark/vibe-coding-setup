@@ -37,8 +37,8 @@
       "fallback": {
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
-        "releaseAsset": "Git-2.56.1-64-bit.exe",
-        "sha256": "c330c72e10b408cc39994bfefdb63542b0d93d21699325c3e0bd874af8a5a559",
+        "releaseAsset": "Git-2.56.1.2-64-bit.exe",
+        "sha256": "4666c08263a3d9e2b2631cc27a4b4b4fac67ce9815470b8fe10219dc09bd8b1f",
         "installerType": "exe",
         "silentArgs": [
           "/VERYSILENT",
@@ -74,8 +74,8 @@
       "fallback": {
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
-        "releaseAsset": "node-v27.0.0-alpha.0.2.0-x64.msi",
-        "sha256": "07e91d96d2c1053a645b8914b387ce43f7cce1434fd95ed4d64f1f8980aabffa",
+        "releaseAsset": "node-v26.14.0-x64.msi",
+        "sha256": "15733229f9d24a1f152926ec7fe0ecde91060df53f260eef24ddcb24767237c5",
         "installerType": "msi",
         "silentArgs": []
       }
@@ -228,8 +228,8 @@
       "fallback": {
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
-        "releaseAsset": "CC-Switch-v4.0.45-Windows.msi",
-        "sha256": "eb57b8c6caf61e51655382a09ce54066f8896610e6686ef256d23e1b1ad29302",
+        "releaseAsset": "CC-Switch-v4.0.46-Windows.msi",
+        "sha256": "dad5a6b4ebcdfe95cf7ef406388fc502ca599407816123dea3a75bf80b37f504",
         "installerType": "msi",
         "silentArgs": []
       }
