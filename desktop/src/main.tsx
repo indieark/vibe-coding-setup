@@ -9,6 +9,7 @@ import {
   Cpu,
   Download,
   FileDown,
+  Globe,
   KeyRound,
   LoaderCircle,
   Link,
@@ -40,11 +41,26 @@ type Provider = {
   model: string;
   apiKey: string;
 };
+type NetworkState = {
+  Mode?: string;
+  ExplicitProxy?: string;
+  ResolvedProxy?: string;
+  ProxySource?: string;
+  ProxyDisabled?: boolean;
+  PacUrl?: string;
+  StaleProxy?: string;
+  GitHubReachable?: boolean | null;
+  GitHubLatencyMs?: number | null;
+  UseMirror?: boolean;
+  ActiveGitHubMirror?: string;
+  Probed?: boolean;
+};
 type Catalog = {
   apps: App[];
   provider: { Name: string; BaseUrl: string; Model: string };
   isAdmin: boolean;
   dryRunOnly: boolean;
+  network?: NetworkState;
 };
 const purpose: Record<string, string> = {
   git: "版本管理",
@@ -66,6 +82,8 @@ function Setup() {
     apiKey: "",
   });
   const [policy, setPolicy] = useState<ImportPolicy>(defaultPolicy);
+  const [network, setNetwork] = useState<NetworkState | null>(null);
+  const [checkingNetwork, setCheckingNetwork] = useState(false);
   const [providerState, setProviderState] = useState<{
     status: string;
     name: string;
@@ -116,6 +134,9 @@ function Setup() {
         listen("installer", (e) => {
           if (!mounted.current) return;
           const event = e.payload as any;
+          if (event.type === "network-status" && event.network) {
+            setNetwork(event.network);
+          }
           if (event.type === "extensions-catalog") {
             setExtensions({ items: event.items, checkedAt: event.checkedAt });
             setComponents((ids) =>
@@ -151,6 +172,19 @@ function Setup() {
       const data = await invoke<Catalog>("get_catalog");
       if (!mounted.current) return;
       setCatalog(data);
+      if (data.network) {
+        setNetwork(data.network);
+        const initialMode =
+          data.network.Mode === "mirror" || data.network.Mode === "direct"
+            ? data.network.Mode
+            : "auto";
+        const initialProxy = data.network.ExplicitProxy || "";
+        setPolicy((p) => ({
+          ...p,
+          networkMode: initialMode,
+          proxy: initialProxy,
+        }));
+      }
       setSelected(
         data.apps.filter((a) => a.defaultInstall !== false).map((a) => a.key),
       );
@@ -171,6 +205,24 @@ function Setup() {
     policy.providerMode === "reuse" &&
     providerState.name === provider.name &&
     providerState.status === "exists";
+  async function inspectNetwork(
+    mode = policy.networkMode,
+    proxyValue = policy.proxy,
+  ) {
+    if (!isTauri() || checkingNetwork) return;
+    setCheckingNetwork(true);
+    try {
+      const result = await invoke<NetworkState>("check_network", {
+        mode,
+        proxy: proxyValue.trim(),
+      });
+      if (mounted.current) setNetwork(result);
+    } catch (error) {
+      if (mounted.current) setNotice("网络检测失败：" + String(error));
+    } finally {
+      if (mounted.current) setCheckingNetwork(false);
+    }
+  }
   async function inspectProvider() {
     if (!provider.name.trim() || !isTauri()) return;
     const name = provider.name;
@@ -333,6 +385,10 @@ function Setup() {
           dryRun: true,
           configureProvider: false,
           provider: {},
+          options: {
+            networkMode: policy.networkMode,
+            proxy: policy.proxy.trim(),
+          },
         },
       });
     } catch (error) {
@@ -367,6 +423,10 @@ function Setup() {
           configureProvider: false,
           provider: {},
           refreshBundle,
+          options: {
+            networkMode: policy.networkMode,
+            proxy: policy.proxy.trim(),
+          },
         },
       });
     } catch (error) {
@@ -440,6 +500,24 @@ function Setup() {
                     ? "安全演练完成"
                     : "本次任务已完成"
         : "准备好你的工作环境";
+  const networkSummary = checkingNetwork
+    ? "正在检测网络与本机代理…"
+    : network?.ResolvedProxy
+      ? `代理 ${network.ResolvedProxy}` +
+        (network.Probed
+          ? network.UseMirror
+            ? " · GitHub 慢，已切国内镜像"
+            : network.GitHubReachable
+              ? ` · GitHub ${network.GitHubLatencyMs ?? 0}ms`
+              : ""
+          : " · winget 自动透传")
+      : policy.networkMode === "mirror" || network?.UseMirror
+        ? `国内镜像模式${network?.ActiveGitHubMirror ? `（${network.ActiveGitHubMirror.replace(/^https?:\/\/|\/$/g, "")}）` : "（npmmirror + GitHub 镜像）"}`
+        : network?.Probed && network?.GitHubReachable
+          ? `直连 GitHub 正常（${network.GitHubLatencyMs ?? 0} ms）`
+          : network?.StaleProxy
+            ? `自动换源（已忽略未启动代理 ${network.StaleProxy}）`
+            : "自动检测系统代理，慢速自动切国内镜像";
   return (
     <div className="shell">
       <TitleBar theme={theme} onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")} onError={setNotice} />
@@ -513,7 +591,63 @@ function Setup() {
             </div>
           )}
           {tab === "setup" ? (
-            <div className="setup-grid">
+            <div className="setup-stage">
+              <div className="network-bar" aria-label="下载源与代理设置">
+                <div className="network-status" role="status">
+                  <Globe size={15} />
+                  <span>{networkSummary}</span>
+                </div>
+                <div className="network-controls">
+                  <div className="kind-tabs" role="group" aria-label="下载源模式">
+                    {(
+                      [
+                        ["auto", "自动"],
+                        ["mirror", "国内镜像"],
+                        ["direct", "直连"],
+                      ] as const
+                    ).map(([modeKey, label]) => (
+                      <button
+                        type="button"
+                        key={modeKey}
+                        disabled={busy || checkingNetwork}
+                        aria-pressed={policy.networkMode === modeKey}
+                        className={policy.networkMode === modeKey ? "active" : ""}
+                        onClick={() =>
+                          setPolicy((p) => ({ ...p, networkMode: modeKey }))
+                        }
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    className="network-proxy-input"
+                    name="networkProxy"
+                    aria-label="代理地址（可选）"
+                    disabled={busy || checkingNetwork}
+                    value={policy.proxy}
+                    onChange={(e) =>
+                      setPolicy((p) => ({ ...p, proxy: e.target.value }))
+                    }
+                    placeholder="代理（可选）如 127.0.0.1:7890"
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                  <button
+                    type="button"
+                    className="text-button network-check-button"
+                    disabled={busy || checkingNetwork || !catalog}
+                    onClick={() => void inspectNetwork()}
+                  >
+                    <RefreshCw
+                      size={13}
+                      className={checkingNetwork ? "spin" : ""}
+                    />
+                    {checkingNetwork ? "检测中" : "检测网络"}
+                  </button>
+                </div>
+              </div>
+              <div className="setup-grid">
               <section className="software panel">
                 <div className="panel-heading">
                   <h2>
@@ -825,6 +959,7 @@ function Setup() {
                   </button>
                 </div>
               </section>
+            </div>
             </div>
           ) : tab === "extensions" ? (
             <Extensions

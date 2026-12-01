@@ -33,6 +33,19 @@ $server = Start-Job -ArgumentList $ready,$repoRoot -ScriptBlock {
                     $content = [IO.File]::ReadAllBytes((Join-Path $RepoRoot $route.TrimStart('/')))
                 }
                 elseif ($route -eq '/broken') { $content = [Text.Encoding]::UTF8.GetBytes('short') }
+                elseif ($route -eq '/slow') {
+                    $headers = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 500000`r`nContent-Type: application/octet-stream`r`nConnection: close`r`n`r`n")
+                    $stream.Write($headers,0,$headers.Length)
+                    $chunk = [Text.Encoding]::ASCII.GetBytes('0123456789')
+                    for ($s = 0; $s -lt 40; $s++) {
+                        try {
+                            $stream.Write($chunk,0,$chunk.Length)
+                            $stream.Flush()
+                            Start-Sleep -Milliseconds 250
+                        } catch { break }
+                    }
+                    continue
+                }
                 elseif ($route -ne '/ok') { $status = '404 Not Found' }
                 $length = $content.Length
                 if ($route -eq '/broken') { $length += 100 }
@@ -90,7 +103,7 @@ try {
         function Copy-BootstrapReleaseAsset {
             param($Repo,$Tag,$DestinationRoot,$RelativePath,$AssetName,$Refresh)
             if ($reuseOnly) { throw 'Local GUI should reuse the existing executable' }
-            if ($AssetName -ne 'IndieArkSetup-0.2.3.exe') { throw 'Unexpected desktop asset' }
+            if ($AssetName -ne 'IndieArkSetup-0.2.4.exe') { throw 'Unexpected desktop asset' }
             $path = Join-Path $DestinationRoot $RelativePath
             [void](New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force)
             [IO.File]::WriteAllBytes($path, [byte[]]@(77,90,0,0))
@@ -157,6 +170,33 @@ try {
         }
     }
     finally { $env:TEMP = $savedTemp }
+    # Network proxy normalization, mirror candidates, SHA256 validation, and low-speed stall cutoff.
+    Assert-True ((ConvertTo-NormalizedProxyUrl -Value '127.0.0.1:7890') -eq 'http://127.0.0.1:7890') 'proxy without scheme normalizes to http'
+    Assert-True ((ConvertTo-NormalizedProxyUrl -Value 'none') -eq 'none') 'proxy none sentinel disables proxy'
+    Assert-True ((ConvertTo-NormalizedProxyUrl -Value 'socks5://127.0.0.1:1080') -eq '') 'socks5 proxy is ignored by HTTP WebProxy'
+    $parsedProxyStr = & $module { Parse-WindowsProxyServerString -ProxyServer 'http=127.0.0.1:7890;https=127.0.0.1:7891' }
+    Assert-True ($parsedProxyStr -eq 'http://127.0.0.1:7891') 'Windows per-protocol proxy string prefers https'
+    $mirrorPref = & $module { Get-GitHubMirrorCandidates -Url 'https://github.com/indieark/vibe-coding-setup/releases/download/bootstrap-assets/skills.zip' -PreferMirror }
+    Assert-True ($mirrorPref.Count -ge 2 -and $mirrorPref[0] -like 'https://*/https://github.com/*' -and $mirrorPref[-1] -eq 'https://github.com/indieark/vibe-coding-setup/releases/download/bootstrap-assets/skills.zip') 'PreferMirror puts GitHub mirror ahead of origin'
+    $loopbackCandidates = & $module { Get-GitHubMirrorCandidates -Url 'http://127.0.0.1:9999/ok' -PreferMirror }
+    Assert-True ($loopbackCandidates.Count -eq 1 -and $loopbackCandidates[0] -eq 'http://127.0.0.1:9999/ok') 'loopback URLs never use mirrors'
+
+    $shaTarget = Join-Path $scratch 'sha-check.bin'
+    $expectedSha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes('new-download'))).Replace('-','').ToLowerInvariant()
+    & $module { param($u,$p,$h) Invoke-DownloadFile -Url $u -DestinationPath $p -ExpectedSha256 $h } ($url + '/ok') $shaTarget $expectedSha | Out-Null
+    Assert-True ([IO.File]::ReadAllText($shaTarget) -eq 'new-download') 'matching SHA256 passes verification'
+    $shaRejected = $false
+    try { & $module { param($u,$p) Invoke-DownloadFile -Url $u -DestinationPath $p -ExpectedSha256 ('0' * 64) } ($url + '/ok') (Join-Path $scratch 'sha-bad.bin') | Out-Null } catch { $shaRejected = $true }
+    Assert-True $shaRejected 'mismatched SHA256 rejects download'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $scratch 'sha-bad.bin'))) 'mismatched SHA256 does not publish file'
+
+    $slowRejected = $false
+    $slowSw = [Diagnostics.Stopwatch]::StartNew()
+    try { & $module { param($u,$p) Invoke-DownloadFile -Url $u -DestinationPath $p -MinSpeedBytesPerSec 10000 -LowSpeedSeconds 2 -ReadWriteTimeoutMs 5000 } ($url + '/slow') (Join-Path $scratch 'slow.bin') | Out-Null } catch { $slowRejected = $true }
+    $slowSw.Stop()
+    Assert-True ($slowRejected -and $slowSw.Elapsed.TotalSeconds -lt 10) ('low-speed download is aborted promptly (' + [int]$slowSw.Elapsed.TotalSeconds + 's)')
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $scratch 'slow.bin'))) 'stalled download leaves no partial target'
+
     Write-Output "PASS: $assertions assertions with loopback HTTP and real launcher child processes"
 }
 finally {

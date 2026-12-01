@@ -35,7 +35,7 @@
 |---|---|
 | **装常用软件** | 默认装 Git、Node.js、Python 3.14、Visual Studio Code、Codex Desktop、ChatGPT (Pake)、CC Switch；Skills Manager 默认不装，可以选装。清单在 [apps.json](manifest/apps.json) |
 | **先查再装** | 装之前并行检查本机已经装了哪些，并显示查完了几个；只对已装的去查目标版本，再决定更新还是跳过，见 [安装执行顺序](docs/installer-flow.md#应用安装门禁) |
-| **主来源失败就换镜像** | 先走公开的主来源，失败后复查一遍，仍然失败才用公开的 `bootstrap-assets` 镜像，见 [主来源和回退来源](docs/installer-flow.md#主来源和回退来源) |
+| **主来源失败就换镜像** | 自动检测本机系统代理并透传给 `winget` 与下载器；无代理且直连慢时自动切 `npmmirror` / GitHub 镜像；下载停滞或持续低速自动熔断换源，回退包支持 SHA256 校验，见 [主来源和回退来源](docs/installer-flow.md#主来源和回退来源) |
 | **私库资产不下发** | 私库资产只在 GitHub Actions 里读，用户机器只访问公开的 `bootstrap-assets`，见 [资产刷新链路](docs/asset-refresh.md) 和 [refresh-bootstrap-assets.yml](.github/workflows/refresh-bootstrap-assets.yml) |
 | **按需导入 Skill / MCP / CLI** | 从公开 `skills.zip` 按 registry / Profile 导入；`-AllSkills` 是 registry 里的全部 Skill，bundled 直接导入，external 按来源拉取。见 [Skill 导入契约](docs/skill-import.md) |
 | **同名 Skill 不乱覆盖** | 用 `.skill-meta.json` 认来源，按 `Tracked / Orphan / Foreign` 三种情况处理，默认先备份不删除，见 [三态判定](docs/skill-import.md#三态判定) |
@@ -142,6 +142,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Desktop.ps1
 | `-NoReplaceOrphan` / `-ReplaceForeign` / `-RenameForeign` | 遇到旧孤儿或第三方同名 Skill 怎么处理，见 [三态策略参数](docs/operations.md#三态策略参数) |
 | `-CcSwitchProviderName` / `-CcSwitchBaseUrl` / `-CcSwitchModel` / `-CcSwitchApiKey` | CC Switch Provider 配置 |
 | `-SkipApps` / `-SkipSkills` / `-SkipCcSwitch` | 跳过对应步骤 |
+| `-NetworkMode` / `-Proxy` | 指定下载源模式（`auto` / `mirror` / `direct`）或 HTTP 代理地址（`none` 禁用） |
 | `-BootstrapAssetsRepo` / `-BootstrapAssetsTag` | 镜像资产位置，默认 `indieark/vibe-coding-setup` 的 `bootstrap-assets` |
 
 Skill、MCP、prereq、Profile 和 bundle 的来源，以上游 registry 仓库 `indieark/00000-model` 里 `00-编程配置/registry/*.yaml` 和 bundle 构建结果为准；安装器这边的说明见 [Skill 导入契约](docs/skill-import.md)。

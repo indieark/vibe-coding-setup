@@ -1,10 +1,32 @@
-Set-StrictMode -Version Latest
+﻿Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $script:OperationProgressLineActive = $false
 $script:OperationProgressLastLineLength = 0
 $script:InstallerEventSink = $null
 $script:InstallerBackups = [Collections.Generic.List[string]]::new()
 $script:InstallerStopPath = ''
+$script:DefaultGitHubMirrors = @(
+    'https://gh-proxy.com/',
+    'https://ghfast.top/',
+    'https://hk.gh-proxy.com/'
+)
+$script:InstallerNetworkConfig = [pscustomobject]@{
+    Mode               = 'auto'
+    ExplicitProxy      = ''
+    ResolvedProxy      = ''
+    ProxySource        = 'none'
+    ProxyDisabled      = $false
+    PacUrl             = ''
+    StaleProxy         = ''
+    GitHubReachable    = $null
+    GitHubLatencyMs    = $null
+    UseMirror          = $false
+    ActiveGitHubMirror = ''
+    GitHubMirrors      = @($script:DefaultGitHubMirrors)
+    WingetProxyReady   = $false
+    WingetProxyTried   = $false
+    Probed             = $false
+}
 
 function Set-InstallerEventSink {
     param([scriptblock]$Sink,[string]$StopPath='')
@@ -223,7 +245,15 @@ function Get-AppManifest {
         throw ((ConvertFrom-Utf8Base64String -Value '5om+5LiN5Yiw5a6J6KOF5riF5Y2V77yaezB9') -f $ManifestPath)
     }
 
-    return Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $parsed = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $netCfg = Get-ObjectPropertyValue -Object $parsed -Name 'network'
+    if ($null -ne $netCfg) {
+        $mirrors = @((Get-ObjectPropertyValue -Object $netCfg -Name 'githubMirrors' -Default @()) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+        if ($mirrors.Count -gt 0) {
+            $script:InstallerNetworkConfig.GitHubMirrors = $mirrors
+        }
+    }
+    return $parsed
 }
 
 function Get-SelectedApps {
@@ -331,6 +361,780 @@ function Resolve-WorkspacePath {
     return Join-Path $WorkspaceRoot $RelativePath
 }
 
+function ConvertTo-NormalizedProxyUrl {
+    param(
+        [AllowEmptyString()]
+        [string]$Value
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return ''
+    }
+
+    $trimmed = $Value.Trim().Trim('"').Trim("'")
+    if ([string]::IsNullOrWhiteSpace($trimmed)) {
+        return ''
+    }
+
+    if ($trimmed -match '^(?i)(none|direct|off)$') {
+        return 'none'
+    }
+
+    $candidate = $trimmed
+    if ($candidate -notmatch '^[A-Za-z][A-Za-z0-9+\-.]*://') {
+        $candidate = 'http://' + $candidate
+    }
+
+    $parsed = $null
+    if (-not [uri]::TryCreate($candidate, [System.UriKind]::Absolute, [ref]$parsed)) {
+        return ''
+    }
+
+    if ($parsed.Scheme -notin @('http', 'https') -or [string]::IsNullOrWhiteSpace($parsed.Host) -or $parsed.Port -le 0) {
+        return ''
+    }
+
+    return ('{0}://{1}:{2}' -f $parsed.Scheme.ToLowerInvariant(), $parsed.Host, $parsed.Port)
+}
+
+function Test-ProxyEndpointReachable {
+    param(
+        [Parameter(Mandatory)]
+        [string]$ProxyUrl,
+        [int]$TimeoutMs = 800
+    )
+
+    $parsed = $null
+    if (-not [uri]::TryCreate($ProxyUrl, [System.UriKind]::Absolute, [ref]$parsed)) {
+        return $false
+    }
+
+    $client = $null
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $async = $client.BeginConnect($parsed.Host, $parsed.Port, $null, $null)
+        if (-not $async.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) {
+            return $false
+        }
+        $client.EndConnect($async)
+        return $true
+    }
+    catch {
+        return $false
+    }
+    finally {
+        if ($client) {
+            try { $client.Close() } catch { }
+        }
+    }
+}
+
+function Parse-WindowsProxyServerString {
+    param(
+        [AllowEmptyString()]
+        [string]$ProxyServer
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ProxyServer)) {
+        return ''
+    }
+
+    $raw = $ProxyServer.Trim()
+    if ($raw -notmatch '=') {
+        return (ConvertTo-NormalizedProxyUrl -Value $raw)
+    }
+
+    $byScheme = @{}
+    foreach ($segment in ($raw -split ';')) {
+        $pair = $segment.Trim()
+        if ($pair -match '^(?<scheme>[A-Za-z0-9]+)\s*=\s*(?<addr>.+)$') {
+            $byScheme[$Matches['scheme'].ToLowerInvariant()] = $Matches['addr'].Trim()
+        }
+    }
+
+    foreach ($preferred in @('https', 'http')) {
+        if ($byScheme.ContainsKey($preferred)) {
+            $normalized = ConvertTo-NormalizedProxyUrl -Value $byScheme[$preferred]
+            if (-not [string]::IsNullOrWhiteSpace($normalized) -and $normalized -ne 'none') {
+                return $normalized
+            }
+        }
+    }
+
+    return ''
+}
+
+function Get-DetectedProxyConfiguration {
+    param(
+        [AllowEmptyString()]
+        [string]$ExplicitProxy = '',
+        [switch]$SkipLivenessCheck
+    )
+
+    $pacUrl = ''
+    $staleProxy = ''
+
+    $explicitNormalized = ConvertTo-NormalizedProxyUrl -Value $ExplicitProxy
+    if ($explicitNormalized -eq 'none') {
+        return [pscustomobject]@{
+            ProxyUrl   = ''
+            Source     = 'explicit-disabled'
+            Disabled   = $true
+            PacUrl     = ''
+            StaleProxy = ''
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($explicitNormalized)) {
+        return [pscustomobject]@{
+            ProxyUrl   = $explicitNormalized
+            Source     = 'explicit'
+            Disabled   = $false
+            PacUrl     = ''
+            StaleProxy = ''
+        }
+    }
+
+    $candidates = New-Object System.Collections.Generic.List[object]
+    foreach ($envName in @('VIBE_CODING_PROXY', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')) {
+        $envValue = [Environment]::GetEnvironmentVariable($envName)
+        $normalized = ConvertTo-NormalizedProxyUrl -Value $envValue
+        if ($normalized -eq 'none') {
+            return [pscustomobject]@{
+                ProxyUrl   = ''
+                Source     = ('env:' + $envName)
+                Disabled   = $true
+                PacUrl     = ''
+                StaleProxy = ''
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($normalized)) {
+            $candidates.Add([pscustomobject]@{ ProxyUrl = $normalized; Source = ('env:' + $envName) })
+        }
+    }
+
+    try {
+        $regPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+        if (Test-Path -LiteralPath $regPath) {
+            $inet = Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue
+            if ($null -ne $inet) {
+                $autoConfig = [string](Get-ObjectPropertyValue -Object $inet -Name 'AutoConfigURL' -Default '')
+                if (-not [string]::IsNullOrWhiteSpace($autoConfig)) {
+                    $pacUrl = $autoConfig.Trim()
+                }
+                $proxyEnable = [int](Get-ObjectPropertyValue -Object $inet -Name 'ProxyEnable' -Default 0)
+                $proxyServer = [string](Get-ObjectPropertyValue -Object $inet -Name 'ProxyServer' -Default '')
+                if ($proxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace($proxyServer)) {
+                    $parsedSys = Parse-WindowsProxyServerString -ProxyServer $proxyServer
+                    if (-not [string]::IsNullOrWhiteSpace($parsedSys)) {
+                        $candidates.Add([pscustomobject]@{ ProxyUrl = $parsedSys; Source = 'system' })
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        # Best-effort registry inspection.
+    }
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $candidates) {
+        if (-not $seen.Add($entry.ProxyUrl)) {
+            continue
+        }
+        if ($SkipLivenessCheck -or (Test-ProxyEndpointReachable -ProxyUrl $entry.ProxyUrl -TimeoutMs 800)) {
+            return [pscustomobject]@{
+                ProxyUrl   = $entry.ProxyUrl
+                Source     = $entry.Source
+                Disabled   = $false
+                PacUrl     = $pacUrl
+                StaleProxy = $staleProxy
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($staleProxy)) {
+            $staleProxy = $entry.ProxyUrl
+        }
+    }
+
+    return [pscustomobject]@{
+        ProxyUrl   = ''
+        Source     = 'none'
+        Disabled   = $false
+        PacUrl     = $pacUrl
+        StaleProxy = $staleProxy
+    }
+}
+
+function Test-LoopbackUri {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Url
+    )
+
+    $parsed = $null
+    if (-not [uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$parsed)) {
+        return $false
+    }
+
+    return ($parsed.Host -in @('127.0.0.1', 'localhost', '::1'))
+}
+
+function Format-TransferSpeed {
+    param(
+        [double]$BytesPerSec
+    )
+
+    if ($BytesPerSec -le 0) {
+        return ''
+    }
+    if ($BytesPerSec -ge 1MB) {
+        return ('{0:N2} MB/s' -f ($BytesPerSec / 1MB))
+    }
+    if ($BytesPerSec -ge 1KB) {
+        return ('{0:N1} KB/s' -f ($BytesPerSec / 1KB))
+    }
+    return ('{0:N0} B/s' -f $BytesPerSec)
+}
+
+function New-InstallerHttpWebRequest {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Url,
+        [int]$TimeoutMs = 15000,
+        [int]$ReadWriteTimeoutMs = 30000,
+        [string]$Method = 'GET',
+        [switch]$NoAutoRedirect,
+        [string]$ProxyOverride = '',
+        [switch]$DisableProxy
+    )
+
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    }
+    catch {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    }
+
+    $request = [System.Net.HttpWebRequest]::Create($Url)
+    $request.Method = $Method
+    $request.AllowAutoRedirect = (-not $NoAutoRedirect.IsPresent)
+    $request.UserAgent = 'VibeCodingSetup/1.0'
+    $request.Timeout = $TimeoutMs
+    $request.ReadWriteTimeout = $ReadWriteTimeoutMs
+
+    if (Test-LoopbackUri -Url $Url) {
+        $request.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
+        return $request
+    }
+
+    if ($DisableProxy.IsPresent -or $script:InstallerNetworkConfig.ProxyDisabled) {
+        $request.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
+        return $request
+    }
+
+    $effectiveProxy = if (-not [string]::IsNullOrWhiteSpace($ProxyOverride)) {
+        $ProxyOverride
+    }
+    else {
+        [string]$script:InstallerNetworkConfig.ResolvedProxy
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($effectiveProxy)) {
+        $request.Proxy = New-Object System.Net.WebProxy($effectiveProxy)
+    }
+
+    return $request
+}
+
+function Get-GitHubMirrorCandidates {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Url,
+        [switch]$PreferMirror
+    )
+
+    if (Test-LoopbackUri -Url $Url) {
+        return ,@($Url)
+    }
+
+    if ($Url -notmatch '^https://(github\.com|raw\.githubusercontent\.com)/') {
+        return ,@($Url)
+    }
+
+    $mirrors = New-Object System.Collections.Generic.List[string]
+    $activeMirror = [string]$script:InstallerNetworkConfig.ActiveGitHubMirror
+    if (-not [string]::IsNullOrWhiteSpace($activeMirror)) {
+        $mirrors.Add($activeMirror.TrimEnd('/') + '/')
+    }
+    foreach ($prefix in @($script:InstallerNetworkConfig.GitHubMirrors)) {
+        if ([string]::IsNullOrWhiteSpace($prefix)) {
+            continue
+        }
+        $normalized = $prefix.TrimEnd('/') + '/'
+        if (-not $mirrors.Contains($normalized)) {
+            $mirrors.Add($normalized)
+        }
+    }
+
+    $mirroredUrls = @($mirrors | ForEach-Object { $_ + $Url })
+    if ($PreferMirror.IsPresent) {
+        return ,@($mirroredUrls + @($Url))
+    }
+    return ,@(@($Url) + $mirroredUrls)
+}
+
+function Test-HttpEndpointLatency {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Url,
+        [int]$TimeoutMs = 4000,
+        [string]$ProxyUrl = '',
+        [switch]$DisableProxy
+    )
+
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $response = $null
+    try {
+        $request = New-InstallerHttpWebRequest -Url $Url -TimeoutMs $TimeoutMs -ReadWriteTimeoutMs $TimeoutMs -Method 'HEAD' -ProxyOverride $ProxyUrl -DisableProxy:$DisableProxy
+        $response = $request.GetResponse()
+        $sw.Stop()
+        return [pscustomobject]@{
+            Reachable  = $true
+            LatencyMs  = [int]$sw.ElapsedMilliseconds
+            StatusCode = [int]$response.StatusCode
+            Error      = ''
+        }
+    }
+    catch [System.Net.WebException] {
+        $sw.Stop()
+        if ($_.Exception.Response) {
+            $code = [int]$_.Exception.Response.StatusCode
+            try { $_.Exception.Response.Close() } catch { }
+            if ($code -ge 200 -and $code -lt 400) {
+                return [pscustomobject]@{
+                    Reachable  = $true
+                    LatencyMs  = [int]$sw.ElapsedMilliseconds
+                    StatusCode = $code
+                    Error      = ''
+                }
+            }
+            return [pscustomobject]@{
+                Reachable  = $false
+                LatencyMs  = [int]$sw.ElapsedMilliseconds
+                StatusCode = $code
+                Error      = $_.Exception.Message
+            }
+        }
+        return [pscustomobject]@{
+            Reachable  = $false
+            LatencyMs  = [int]$sw.ElapsedMilliseconds
+            StatusCode = 0
+            Error      = $_.Exception.Message
+        }
+    }
+    catch {
+        $sw.Stop()
+        return [pscustomobject]@{
+            Reachable  = $false
+            LatencyMs  = [int]$sw.ElapsedMilliseconds
+            StatusCode = 0
+            Error      = $_.Exception.Message
+        }
+    }
+    finally {
+        if ($response) {
+            try { $response.Close() } catch { }
+        }
+    }
+}
+
+function Get-InstallerNetworkState {
+    return [pscustomobject]@{
+        Mode               = [string]$script:InstallerNetworkConfig.Mode
+        ExplicitProxy      = [string]$script:InstallerNetworkConfig.ExplicitProxy
+        ResolvedProxy      = [string]$script:InstallerNetworkConfig.ResolvedProxy
+        ProxySource        = [string]$script:InstallerNetworkConfig.ProxySource
+        ProxyDisabled      = [bool]$script:InstallerNetworkConfig.ProxyDisabled
+        PacUrl             = [string]$script:InstallerNetworkConfig.PacUrl
+        StaleProxy         = [string]$script:InstallerNetworkConfig.StaleProxy
+        GitHubReachable    = $script:InstallerNetworkConfig.GitHubReachable
+        GitHubLatencyMs    = $script:InstallerNetworkConfig.GitHubLatencyMs
+        UseMirror          = [bool]$script:InstallerNetworkConfig.UseMirror
+        ActiveGitHubMirror = [string]$script:InstallerNetworkConfig.ActiveGitHubMirror
+        WingetProxyReady   = [bool]$script:InstallerNetworkConfig.WingetProxyReady
+        Probed             = [bool]$script:InstallerNetworkConfig.Probed
+    }
+}
+
+function Initialize-InstallerNetwork {
+    param(
+        [ValidateSet('auto', 'direct', 'mirror')]
+        [string]$Mode = 'auto',
+        [AllowEmptyString()]
+        [string]$Proxy = '',
+        [string[]]$GitHubMirrors = @(),
+        [switch]$SkipProbe,
+        [switch]$Force,
+        [switch]$Quiet
+    )
+
+    if ($GitHubMirrors -and $GitHubMirrors.Count -gt 0) {
+        $validMirrors = @($GitHubMirrors | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($validMirrors.Count -gt 0) {
+            $script:InstallerNetworkConfig.GitHubMirrors = $validMirrors
+        }
+    }
+
+    $normalizedMode = $Mode.ToLowerInvariant()
+    if (-not $Force.IsPresent -and -not $SkipProbe.IsPresent -and $script:InstallerNetworkConfig.Probed -and
+        $script:InstallerNetworkConfig.Mode -eq $normalizedMode -and $script:InstallerNetworkConfig.ExplicitProxy -eq $Proxy) {
+        return (Get-InstallerNetworkState)
+    }
+
+    $proxyInfo = Get-DetectedProxyConfiguration -ExplicitProxy $Proxy
+    $script:InstallerNetworkConfig.Mode = $normalizedMode
+    $script:InstallerNetworkConfig.ExplicitProxy = $Proxy
+    $script:InstallerNetworkConfig.ResolvedProxy = [string]$proxyInfo.ProxyUrl
+    $script:InstallerNetworkConfig.ProxySource = [string]$proxyInfo.Source
+    $script:InstallerNetworkConfig.ProxyDisabled = [bool]$proxyInfo.Disabled
+    $script:InstallerNetworkConfig.PacUrl = [string]$proxyInfo.PacUrl
+    $script:InstallerNetworkConfig.StaleProxy = [string]$proxyInfo.StaleProxy
+    $script:InstallerNetworkConfig.ActiveGitHubMirror = ''
+    $script:InstallerNetworkConfig.GitHubReachable = $null
+    $script:InstallerNetworkConfig.GitHubLatencyMs = $null
+
+    if (-not $Quiet.IsPresent) {
+        if (-not [string]::IsNullOrWhiteSpace($proxyInfo.StaleProxy)) {
+            Write-Log -Level 'WARN' -Message ((ConvertFrom-Utf8Base64String -Value '5qOA5rWL5Yiw5pyq5ZCv5Yqo55qE5q6L55WZ5Luj55CG6YWN572u77yIezB977yJ77yM5bey6Ieq5Yqo5b+955Wl') -f $proxyInfo.StaleProxy)
+        }
+        if (-not [string]::IsNullOrWhiteSpace($proxyInfo.ProxyUrl)) {
+            Write-Log -Message ((ConvertFrom-Utf8Base64String -Value '5bey5qOA5rWL5Yiw5Y+v55So5Luj55CG77yIezB977yJ77yaezF9') -f $proxyInfo.Source, $proxyInfo.ProxyUrl)
+        }
+    }
+
+    if ($SkipProbe.IsPresent) {
+        $script:InstallerNetworkConfig.UseMirror = ($normalizedMode -eq 'mirror')
+        $script:InstallerNetworkConfig.Probed = $false
+        return (Get-InstallerNetworkState)
+    }
+
+    if (-not $Quiet.IsPresent) {
+        Write-Log -Message (ConvertFrom-Utf8Base64String -Value '5q2j5Zyo5qOA5rWL572R57uc546v5aKD5LiO5pys5py65Luj55CGLi4u')
+    }
+
+    if ($normalizedMode -eq 'direct') {
+        $script:InstallerNetworkConfig.UseMirror = $false
+        $probe = Test-HttpEndpointLatency -Url 'https://github.com/indieark/vibe-coding-setup' -TimeoutMs 4000
+        $script:InstallerNetworkConfig.GitHubReachable = [bool]$probe.Reachable
+        $script:InstallerNetworkConfig.GitHubLatencyMs = if ($probe.Reachable) { $probe.LatencyMs } else { $null }
+        $script:InstallerNetworkConfig.Probed = $true
+        if (-not $Quiet.IsPresent) {
+            $detail = if (-not [string]::IsNullOrWhiteSpace($proxyInfo.ProxyUrl)) { $proxyInfo.ProxyUrl } else { ConvertFrom-Utf8Base64String -Value '55u06L+e' }
+            Write-Log -Message ((ConvertFrom-Utf8Base64String -Value '572R57uc562W55Wl77ya55u06L+e5LyY5YWI77yIezB977yJ') -f $detail)
+        }
+        return (Get-InstallerNetworkState)
+    }
+
+    $selectFastestGitHubMirror = {
+        $testTarget = 'https://raw.githubusercontent.com/indieark/vibe-coding-setup/main/manifest/apps.json'
+        foreach ($prefix in @($script:InstallerNetworkConfig.GitHubMirrors)) {
+            if ([string]::IsNullOrWhiteSpace($prefix)) {
+                continue
+            }
+            $normalizedPrefix = $prefix.TrimEnd('/') + '/'
+            $probeMirror = Test-HttpEndpointLatency -Url ($normalizedPrefix + $testTarget) -TimeoutMs 4000 -DisableProxy
+            if ($probeMirror.Reachable) {
+                $script:InstallerNetworkConfig.ActiveGitHubMirror = $normalizedPrefix
+                return $normalizedPrefix
+            }
+        }
+        return ''
+    }
+
+    if ($normalizedMode -eq 'mirror') {
+        $script:InstallerNetworkConfig.UseMirror = $true
+        $chosen = & $selectFastestGitHubMirror
+        $script:InstallerNetworkConfig.Probed = $true
+        if (-not $Quiet.IsPresent) {
+            $label = if (-not [string]::IsNullOrWhiteSpace($chosen)) { $chosen.TrimEnd('/') } else { 'npmmirror' }
+            Write-Log -Message ((ConvertFrom-Utf8Base64String -Value '572R57uc562W55Wl77ya5Zu95YaF6ZWc5YOP5LyY5YWI77yIezB977yJ') -f $label)
+        }
+        return (Get-InstallerNetworkState)
+    }
+
+    # Auto mode: probe GitHub via detected proxy (if any) or direct.
+    $ghProbe = Test-HttpEndpointLatency -Url 'https://github.com/indieark/vibe-coding-setup' -TimeoutMs 4000
+    $script:InstallerNetworkConfig.GitHubReachable = [bool]$ghProbe.Reachable
+    $script:InstallerNetworkConfig.GitHubLatencyMs = if ($ghProbe.Reachable) { $ghProbe.LatencyMs } else { $null }
+    if ($ghProbe.Reachable -and $ghProbe.LatencyMs -le 2500) {
+        $script:InstallerNetworkConfig.UseMirror = $false
+        if (-not $Quiet.IsPresent) {
+            Write-Log -Message ((ConvertFrom-Utf8Base64String -Value 'R2l0SHViIOi/numAmuato+W4uO+8iHswfSBtc++8ie+8jOS8mOWFiOS9v+eUqOS4u+adpea6kA==') -f $ghProbe.LatencyMs)
+        }
+    }
+    else {
+        $script:InstallerNetworkConfig.UseMirror = $true
+        [void](& $selectFastestGitHubMirror)
+        if (-not $Quiet.IsPresent) {
+            Write-Log -Message (ConvertFrom-Utf8Base64String -Value 'R2l0SHViIOebtOi/nui+g+aFouaIluS4jeWPr+i+vu+8jOW3suiHquWKqOWIh+aNouWbveWGhemVnOWDj+a6kA==')
+        }
+    }
+
+    $script:InstallerNetworkConfig.Probed = $true
+    return (Get-InstallerNetworkState)
+}
+
+function Enable-WingetProxyIfNeeded {
+    if ([string]::IsNullOrWhiteSpace($script:InstallerNetworkConfig.ResolvedProxy)) {
+        return $false
+    }
+
+    if ($script:InstallerNetworkConfig.WingetProxyReady) {
+        return $true
+    }
+
+    if ($script:InstallerNetworkConfig.WingetProxyTried) {
+        return $false
+    }
+
+    $script:InstallerNetworkConfig.WingetProxyTried = $true
+    if (-not (Test-WingetInstalled)) {
+        return $false
+    }
+
+    try {
+        $infoText = (& winget --info 2>$null | Out-String)
+        if ($infoText -match 'ProxyCommandLineOptions\s+(Enabled|\S*\u5df2\u542f\u7528)') {
+            $script:InstallerNetworkConfig.WingetProxyReady = $true
+            return $true
+        }
+    }
+    catch {
+        # Continue to explicit enable attempt when elevated.
+    }
+
+    if (-not (Test-IsAdministrator)) {
+        return $false
+    }
+
+    try {
+        $proc = Start-Process -FilePath 'winget.exe' -ArgumentList @('settings', '--enable', 'ProxyCommandLineOptions') -PassThru -NoNewWindow -ErrorAction Stop
+        if ($proc.WaitForExit(10000) -and $proc.ExitCode -eq 0) {
+            $script:InstallerNetworkConfig.WingetProxyReady = $true
+            return $true
+        }
+        if (-not $proc.HasExited) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+    catch {
+        # Older winget versions without ProxyCommandLineOptions fall back safely.
+    }
+
+    return $false
+}
+
+function Invoke-JsonGet {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Url,
+        [int]$TimeoutMs = 15000,
+        [switch]$DisableProxy
+    )
+
+    $response = $null
+    $reader = $null
+    try {
+        $request = New-InstallerHttpWebRequest -Url $Url -TimeoutMs $TimeoutMs -ReadWriteTimeoutMs $TimeoutMs -Method 'GET' -DisableProxy:$DisableProxy
+        $request.Accept = 'application/json'
+        $response = $request.GetResponse()
+        $reader = New-Object System.IO.StreamReader($response.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $text = $reader.ReadToEnd()
+        return ($text | ConvertFrom-Json)
+    }
+    finally {
+        if ($reader) { $reader.Dispose() }
+        if ($response) { $response.Close() }
+    }
+}
+
+function Resolve-CnMirrorInstaller {
+    param(
+        [Parameter(Mandatory)]
+        [pscustomobject]$Definition
+    )
+
+    $cnMirror = Get-ObjectPropertyValue -Object $Definition -Name 'cnMirror'
+    if ($null -eq $cnMirror) {
+        return $null
+    }
+
+    $mirrorType = [string](Get-ObjectPropertyValue -Object $cnMirror -Name 'type' -Default '')
+    $installerType = [string](Get-ObjectPropertyValue -Object $cnMirror -Name 'installerType' -Default 'exe')
+    $silentArgs = @((Get-ObjectPropertyValue -Object $cnMirror -Name 'silentArgs' -Default @()))
+
+    switch ($mirrorType) {
+        'npmmirror-git' {
+            $indexUrl = [string]$cnMirror.indexUrl
+            $dirs = @(Invoke-JsonGet -Url $indexUrl -TimeoutMs 15000 -DisableProxy)
+            $latestDir = @(
+                $dirs |
+                Where-Object { $_.name -match '^v(?<ver>\d+\.\d+\.\d+)\.windows\.(?<win>\d+)/$' } |
+                Sort-Object {
+                    $m = [regex]::Match([string]$_.name, '^v(?<ver>\d+\.\d+\.\d+)\.windows\.(?<win>\d+)/$')
+                    [version]('{0}.{1}' -f $m.Groups['ver'].Value, $m.Groups['win'].Value)
+                } -Descending |
+                Select-Object -First 1
+            )
+            if ($latestDir.Count -eq 0) {
+                throw 'No Git for Windows release directory found on npmmirror.'
+            }
+            $files = @(Invoke-JsonGet -Url ([string]$latestDir[0].url) -TimeoutMs 15000 -DisableProxy)
+            $exe = @($files | Where-Object { $_.name -match '^Git-[0-9][0-9A-Za-z.\-]*-64-bit\.exe$' } | Select-Object -First 1)
+            if ($exe.Count -eq 0) {
+                throw ('No 64-bit Git installer found in {0}' -f $latestDir[0].url)
+            }
+            $verMatch = [regex]::Match([string]$exe[0].name, '^Git-(?<ver>[0-9][0-9A-Za-z.\-]*)-64-bit\.exe$')
+            return [pscustomobject]@{
+                Url           = [string]$exe[0].url
+                FileName      = [string]$exe[0].name
+                Version       = if ($verMatch.Success) { $verMatch.Groups['ver'].Value } else { '' }
+                InstallerType = $installerType
+                SilentArgs    = $silentArgs
+                Source        = 'cn-mirror'
+            }
+        }
+        'npmmirror-node' {
+            $indexUrl = [string]$cnMirror.indexUrl
+            $baseUrl = ([string]$cnMirror.baseUrl).TrimEnd('/')
+            $entries = @(Invoke-JsonGet -Url $indexUrl -TimeoutMs 15000 -DisableProxy)
+            $latest = @(
+                $entries |
+                Where-Object { $_.version -match '^v\d+\.\d+\.\d+$' -and ($_.files -contains 'win-x64-msi') } |
+                Select-Object -First 1
+            )
+            if ($latest.Count -eq 0) {
+                throw 'No stable Node.js win-x64 MSI found on npmmirror.'
+            }
+            $verTag = [string]$latest[0].version
+            $fileName = 'node-{0}-x64.msi' -f $verTag
+            return [pscustomobject]@{
+                Url           = '{0}/{1}/{2}' -f $baseUrl, $verTag, $fileName
+                FileName      = $fileName
+                Version       = $verTag.TrimStart('v')
+                InstallerType = $installerType
+                SilentArgs    = $silentArgs
+                Source        = 'cn-mirror'
+            }
+        }
+        'npmmirror-python' {
+            $indexUrl = [string]$cnMirror.indexUrl
+            $series = [string](Get-ObjectPropertyValue -Object $cnMirror -Name 'series' -Default '3.14')
+            $minVerRaw = [string](Get-ObjectPropertyValue -Object $Definition -Name 'minimumVersion' -Default '')
+            $minVer = if (-not [string]::IsNullOrWhiteSpace($minVerRaw)) { [version]$minVerRaw } else { [version]'0.0.0' }
+            $dirs = @(Invoke-JsonGet -Url $indexUrl -TimeoutMs 15000 -DisableProxy)
+            $matchingDirs = @(
+                $dirs |
+                Where-Object {
+                    $_.name -match ('^(?<ver>{0}\.\d+)/$' -f [regex]::Escape($series)) -and
+                    ([version]$Matches['ver'] -ge $minVer)
+                } |
+                Sort-Object { [version](([string]$_.name).TrimEnd('/')) } -Descending
+            )
+            foreach ($dir in $matchingDirs) {
+                $verStr = ([string]$dir.name).TrimEnd('/')
+                $files = @(Invoke-JsonGet -Url ([string]$dir.url) -TimeoutMs 15000 -DisableProxy)
+                $expectedName = 'python-{0}-amd64.exe' -f $verStr
+                $exe = @($files | Where-Object { $_.name -eq $expectedName } | Select-Object -First 1)
+                if ($exe.Count -gt 0) {
+                    return [pscustomobject]@{
+                        Url           = [string]$exe[0].url
+                        FileName      = $expectedName
+                        Version       = $verStr
+                        InstallerType = $installerType
+                        SilentArgs    = $silentArgs
+                        Source        = 'cn-mirror'
+                    }
+                }
+            }
+            throw ('No published Python {0} >= {1} installer found on npmmirror.' -f $series, $minVer)
+        }
+        'direct-url' {
+            $url = [string]$cnMirror.url
+            $fileName = [string](Get-ObjectPropertyValue -Object $cnMirror -Name 'fileName' -Default '')
+            if ([string]::IsNullOrWhiteSpace($fileName)) {
+                $fileName = Split-Path -Leaf ([uri]$url).AbsolutePath
+            }
+            return [pscustomobject]@{
+                Url           = $url
+                FileName      = $fileName
+                Version       = ''
+                InstallerType = $installerType
+                SilentArgs    = $silentArgs
+                Source        = 'cn-mirror'
+            }
+        }
+        default {
+            throw ('Unsupported cnMirror type: {0}' -f $mirrorType)
+        }
+    }
+}
+
+function Install-AppFromCnMirror {
+    param(
+        [Parameter(Mandatory)]
+        [pscustomobject]$Definition,
+        [Parameter(Mandatory)]
+        [string]$DownloadsRoot,
+        [switch]$DryRun
+    )
+
+    Write-Log -Message ((ConvertFrom-Utf8Base64String -Value '5q2j5Zyo5L2/55So5Zu95YaF6auY6YCf6ZWc5YOP5a6J6KOFIHswfS4uLg==') -f $Definition.name)
+    $resolved = Resolve-CnMirrorInstaller -Definition $Definition
+    if ($null -eq $resolved) {
+        return $null
+    }
+
+    $minimumVersion = [string](Get-ObjectPropertyValue -Object $Definition -Name 'minimumVersion' -Default '')
+    if (-not [string]::IsNullOrWhiteSpace($minimumVersion) -and -not [string]::IsNullOrWhiteSpace($resolved.Version)) {
+        $comparison = Compare-VersionStrings -LeftVersion $resolved.Version -RightVersion $minimumVersion
+        if ($null -eq $comparison -or $comparison -lt 0) {
+            throw ('CN mirror {0} ({1}) does not meet minimumVersion >= {2}.' -f $Definition.name, $resolved.Version, $minimumVersion)
+        }
+    }
+
+    $destination = Join-Path $DownloadsRoot $resolved.FileName
+    Invoke-DownloadFile -Url $resolved.Url -DestinationPath $destination -NoMirrorFallback -DryRun:$DryRun | Out-Null
+    Install-DownloadedPackage `
+        -PackagePath $destination `
+        -InstallerType $resolved.InstallerType `
+        -SilentArgs $resolved.SilentArgs `
+        -DryRun:$DryRun
+
+    if (-not $DryRun -and -not [string]::IsNullOrWhiteSpace($minimumVersion)) {
+        Reset-InstallDetectionState
+        $installed = Get-InstalledAppVersion -Definition $Definition
+        $comparison = Compare-VersionStrings -LeftVersion $installed.Version -RightVersion $minimumVersion
+        if (-not $installed.Found -or $null -eq $comparison -or $comparison -lt 0) {
+            throw ('CN mirror install completed but {0} >= {1} could not be confirmed.' -f $Definition.name, $minimumVersion)
+        }
+    }
+
+    $detail = if (-not [string]::IsNullOrWhiteSpace($resolved.Version)) {
+        '{0} ({1})' -f $resolved.FileName, $resolved.Version
+    }
+    else {
+        $resolved.FileName
+    }
+
+    return [pscustomobject]@{
+        Name   = $Definition.name
+        Key    = $Definition.key
+        Status = 'ok'
+        Source = 'cn-mirror'
+        Detail = $detail
+    }
+}
+
 function Get-GitHubLatestReleaseAsset {
     param(
         [Parameter(Mandatory)]
@@ -340,13 +1144,21 @@ function Get-GitHubLatestReleaseAsset {
     )
 
     $uri = 'https://api.github.com/repos/{0}/releases/latest' -f $Repo
-    $headers = @{
-        'User-Agent' = 'VibeCodingSetup/1.0'
-        'Accept'     = 'application/vnd.github+json'
+    Write-Log -Message ((ConvertFrom-Utf8Base64String -Value '5q2j5Zyo5p+l6K+iIEdpdEh1YiDmnIDmlrAgUmVsZWFzZe+8mnswfQ==') -f $Repo)
+    $response = $null
+    $reader = $null
+    try {
+        $request = New-InstallerHttpWebRequest -Url $uri -TimeoutMs 15000 -ReadWriteTimeoutMs 15000 -Method 'GET'
+        $request.Accept = 'application/vnd.github+json'
+        $response = $request.GetResponse()
+        $reader = New-Object System.IO.StreamReader($response.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $release = $reader.ReadToEnd() | ConvertFrom-Json
+    }
+    finally {
+        if ($reader) { $reader.Dispose() }
+        if ($response) { $response.Close() }
     }
 
-    Write-Log -Message ((ConvertFrom-Utf8Base64String -Value '5q2j5Zyo5p+l6K+iIEdpdEh1YiDmnIDmlrAgUmVsZWFzZe+8mnswfQ==') -f $Repo)
-    $release = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get
     $asset = $release.assets | Where-Object { $_.name -match $AssetPattern } | Select-Object -First 1
 
     if (-not $asset) {
@@ -368,10 +1180,7 @@ function Get-GitHubLatestTagViaRedirect {
     )
 
     $url = 'https://github.com/{0}/releases/latest' -f $Repo
-    $request = [System.Net.HttpWebRequest]::Create($url)
-    $request.Method = 'GET'
-    $request.AllowAutoRedirect = $false
-    $request.UserAgent = 'VibeCodingSetup/1.0'
+    $request = New-InstallerHttpWebRequest -Url $url -TimeoutMs 15000 -ReadWriteTimeoutMs 15000 -Method 'GET' -NoAutoRedirect
 
     try {
         $response = [System.Net.HttpWebResponse]$request.GetResponse()
@@ -409,6 +1218,12 @@ function Invoke-DownloadFile {
         [string]$Url,
         [Parameter(Mandatory)]
         [string]$DestinationPath,
+        [string]$ExpectedSha256 = '',
+        [int]$ConnectTimeoutMs = 15000,
+        [int]$ReadWriteTimeoutMs = 30000,
+        [int]$MinSpeedBytesPerSec = 51200,
+        [int]$LowSpeedSeconds = 30,
+        [switch]$NoMirrorFallback,
         [switch]$DryRun
     )
 
@@ -418,57 +1233,138 @@ function Invoke-DownloadFile {
     }
 
     Initialize-Directory -Path (Split-Path -Parent $DestinationPath)
-    Write-Log -Message ((ConvertFrom-Utf8Base64String -Value '5q2j5Zyo5LiL6L29IHswfQ==') -f $Url)
-    $response = $null
-    $inputStream = $null
-    $outputStream = $null
-    $pendingPath = '{0}.{1}.download' -f $DestinationPath, [guid]::NewGuid().ToString('N')
-    try {
-        $request = [System.Net.HttpWebRequest]::Create($Url)
-        $request.AllowAutoRedirect = $true
-        $request.UserAgent = 'VibeCodingSetup/1.0'
-        $request.Timeout = 120000
-        $request.ReadWriteTimeout = 120000
-        $response = $request.GetResponse()
-        $totalBytes = [int64]$response.ContentLength
-        $inputStream = $response.GetResponseStream()
-        $outputStream = [System.IO.File]::Open($pendingPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-        $buffer = New-Object byte[] 1048576
-        $readBytes = 0
-        $downloadedBytes = [int64]0
-        $lastProgressPercent = -1
+    $candidates = @(
+        if ($NoMirrorFallback.IsPresent) {
+            $Url
+        }
+        else {
+            Get-GitHubMirrorCandidates -Url $Url -PreferMirror:([bool]$script:InstallerNetworkConfig.UseMirror)
+        }
+    )
 
-        do {
-            $readBytes = $inputStream.Read($buffer, 0, $buffer.Length)
-            if ($readBytes -gt 0) {
-                $outputStream.Write($buffer, 0, $readBytes)
-                $downloadedBytes += $readBytes
+    $leafName = Split-Path -Leaf $DestinationPath
+    $downloadLabel = ConvertFrom-Utf8Base64String -Value '5LiL6L29'
+    $lastError = $null
 
-                if ($totalBytes -gt 0) {
+    for ($candidateIndex = 0; $candidateIndex -lt $candidates.Count; $candidateIndex++) {
+        $candidateUrl = [string]$candidates[$candidateIndex]
+        $isMirrorCandidate = ($candidateUrl -ne $Url)
+        if ($isMirrorCandidate) {
+            Write-Log -Message ((ConvertFrom-Utf8Base64String -Value '5q2j5Zyo6YCa6L+H5Zu95YaF6ZWc5YOP5LiL6L2977yaezB9') -f $leafName)
+        }
+        else {
+            Write-Log -Message ((ConvertFrom-Utf8Base64String -Value '5q2j5Zyo5LiL6L29IHswfQ==') -f $candidateUrl)
+        }
+
+        $response = $null
+        $inputStream = $null
+        $outputStream = $null
+        $pendingPath = '{0}.{1}.download' -f $DestinationPath, [guid]::NewGuid().ToString('N')
+        try {
+            $request = New-InstallerHttpWebRequest `
+                -Url $candidateUrl `
+                -TimeoutMs $ConnectTimeoutMs `
+                -ReadWriteTimeoutMs $ReadWriteTimeoutMs `
+                -DisableProxy:$isMirrorCandidate
+            $response = $request.GetResponse()
+            $totalBytes = [int64]$response.ContentLength
+            $inputStream = $response.GetResponseStream()
+            if ($inputStream.CanTimeout) {
+                $inputStream.ReadTimeout = $ReadWriteTimeoutMs
+            }
+            $outputStream = [System.IO.File]::Open($pendingPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            $buffer = New-Object byte[] 65536
+            $readBytes = 0
+            $downloadedBytes = [int64]0
+            $lastProgressPercent = -1
+            $lastProgressAt = [DateTime]::UtcNow
+            $windowStartAt = [DateTime]::UtcNow
+            $windowStartBytes = [int64]0
+            $lowSpeedSince = $null
+
+            do {
+                $readBytes = $inputStream.Read($buffer, 0, $buffer.Length)
+                $now = [DateTime]::UtcNow
+                if ($readBytes -gt 0) {
+                    $outputStream.Write($buffer, 0, $readBytes)
+                    $downloadedBytes += $readBytes
+                }
+
+                $windowElapsed = ($now - $windowStartAt).TotalSeconds
+                $speedText = ''
+                if ($windowElapsed -ge 1.0) {
+                    $windowBytes = $downloadedBytes - $windowStartBytes
+                    $speedBps = $windowBytes / $windowElapsed
+                    $speedText = Format-TransferSpeed -BytesPerSec $speedBps
+
+                    $stillDownloading = ($readBytes -gt 0) -and ($totalBytes -lt 0 -or $downloadedBytes -lt $totalBytes)
+                    if ($stillDownloading -and $MinSpeedBytesPerSec -gt 0 -and $LowSpeedSeconds -gt 0) {
+                        if ($speedBps -lt $MinSpeedBytesPerSec) {
+                            if ($null -eq $lowSpeedSince) {
+                                $lowSpeedSince = $windowStartAt
+                            }
+                            elseif (($now - $lowSpeedSince).TotalSeconds -ge $LowSpeedSeconds) {
+                                throw ('Download too slow ({0} < {1} for {2}s): {3}' -f (Format-TransferSpeed -BytesPerSec $speedBps), (Format-TransferSpeed -BytesPerSec $MinSpeedBytesPerSec), $LowSpeedSeconds, $candidateUrl)
+                            }
+                        }
+                        else {
+                            $lowSpeedSince = $null
+                        }
+                    }
+
+                    $windowStartAt = $now
+                    $windowStartBytes = $downloadedBytes
+                }
+
+                if ($readBytes -gt 0 -and $totalBytes -gt 0) {
                     $progressPercent = [int](($downloadedBytes * 100) / $totalBytes)
-                    if ($progressPercent -ge 100 -or $progressPercent -ge ($lastProgressPercent + 5)) {
-                        Write-OperationProgress -Label (ConvertFrom-Utf8Base64String -Value '5LiL6L29') -Percent $progressPercent -Detail (Split-Path -Leaf $DestinationPath)
+                    $shouldEmit = ($progressPercent -ge 100) -or ($progressPercent -ge ($lastProgressPercent + 5)) -or ((($now - $lastProgressAt).TotalSeconds -ge 1.0) -and (-not [string]::IsNullOrWhiteSpace($speedText)))
+                    if ($shouldEmit) {
+                        $detailText = if (-not [string]::IsNullOrWhiteSpace($speedText)) { '{0} ({1})' -f $leafName, $speedText } else { $leafName }
+                        Write-OperationProgress -Label $downloadLabel -Percent $progressPercent -Detail $detailText
                         $lastProgressPercent = $progressPercent
+                        $lastProgressAt = $now
                     }
                 }
-            }
-        } while ($readBytes -gt 0)
+            } while ($readBytes -gt 0)
 
-        if ($totalBytes -ge 0 -and $downloadedBytes -ne $totalBytes) {
-            throw ('Incomplete download: {0}; expected {1} bytes, received {2}.' -f $Url, $totalBytes, $downloadedBytes)
+            if ($totalBytes -ge 0 -and $downloadedBytes -ne $totalBytes) {
+                throw ('Incomplete download: {0}; expected {1} bytes, received {2}.' -f $candidateUrl, $totalBytes, $downloadedBytes)
+            }
+            $outputStream.Dispose()
+            $outputStream = $null
+
+            if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+                $actualHash = (Get-FileHash -LiteralPath $pendingPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                $expectedNormalized = $ExpectedSha256.Trim().ToLowerInvariant()
+                if ($actualHash -ne $expectedNormalized) {
+                    throw ((ConvertFrom-Utf8Base64String -Value '5paH5Lu2IFNIQTI1NiDmoKHpqozmnKrpgJrov4fvvJp7MH0=') -f ('{0} (expected {1}, got {2})' -f $leafName, $expectedNormalized, $actualHash))
+                }
+                Write-Log -Message ((ConvertFrom-Utf8Base64String -Value '5bey6aqM6K+B5a6J6KOF5YyFIFNIQTI1Nu+8mnswfQ==') -f $leafName)
+            }
+
+            Move-Item -LiteralPath $pendingPath -Destination $DestinationPath -Force
+            Write-OperationProgress -Label $downloadLabel -Percent 100 -Detail $leafName -Completed
+            return $DestinationPath
         }
-        $outputStream.Dispose()
-        $outputStream = $null
-        Move-Item -LiteralPath $pendingPath -Destination $DestinationPath -Force
-        Write-OperationProgress -Label (ConvertFrom-Utf8Base64String -Value '5LiL6L29') -Percent 100 -Detail (Split-Path -Leaf $DestinationPath) -Completed
+        catch {
+            $lastError = $_
+            if ($candidateIndex -lt ($candidates.Count - 1)) {
+                Write-Log -Level 'WARN' -Message ((ConvertFrom-Utf8Base64String -Value '5b2T5YmN5LiL6L295rqQ5aSx6LSl5oiW6L+H5oWi77yIezB977yJ77yM5q2j5Zyo5YiH5o2i5LiL5LiA5Liq5YCZ6YCJ5rqQLi4u') -f $_.Exception.Message)
+            }
+        }
+        finally {
+            if ($outputStream) { $outputStream.Dispose() }
+            if ($inputStream) { $inputStream.Dispose() }
+            if ($response) { $response.Dispose() }
+            if (Test-Path -LiteralPath $pendingPath) { Remove-Item -LiteralPath $pendingPath -Force }
+        }
     }
-    finally {
-        if ($outputStream) { $outputStream.Dispose() }
-        if ($inputStream) { $inputStream.Dispose() }
-        if ($response) { $response.Dispose() }
-        if (Test-Path -LiteralPath $pendingPath) { Remove-Item -LiteralPath $pendingPath -Force }
+
+    if ($null -ne $lastError) {
+        throw $lastError.Exception
     }
-    return $DestinationPath
+    throw ('Download failed: {0}' -f $Url)
 }
 
 function Get-GitHubReleaseAssetDownloadUrl {
@@ -598,8 +1494,10 @@ function Get-WingetProgressInfo {
 
     if ($Line -match '(?<percent>\d{1,3})%' -and $Line -notmatch '[A-Za-z]') {
         return [pscustomobject]@{
-            Percent = [int]$Matches['percent']
-            Detail  = $null
+            Percent    = [int]$Matches['percent']
+            Detail     = $null
+            DoneBytes  = $null
+            TotalBytes = $null
         }
     }
 
@@ -608,8 +1506,10 @@ function Get-WingetProgressInfo {
         $totalBytes = ConvertTo-WingetByteCount -Value $Matches['total'] -Unit $Matches['totalUnit']
         if ($totalBytes -gt 0) {
             return [pscustomobject]@{
-                Percent = [Math]::Min(100, [Math]::Max(0, [int](($doneBytes * 100) / $totalBytes)))
-                Detail  = ('{0} {1} / {2}' -f (ConvertFrom-Utf8Base64String -Value '5q2j5Zyo5LiL6L29'), ('{0} {1}' -f $Matches['done'], $Matches['doneUnit']), ('{0} {1}' -f $Matches['total'], $Matches['totalUnit']))
+                Percent    = [Math]::Min(100, [Math]::Max(0, [int](($doneBytes * 100) / $totalBytes)))
+                Detail     = ('{0} {1} / {2}' -f (ConvertFrom-Utf8Base64String -Value '5q2j5Zyo5LiL6L29'), ('{0} {1}' -f $Matches['done'], $Matches['doneUnit']), ('{0} {1}' -f $Matches['total'], $Matches['totalUnit']))
+                DoneBytes  = $doneBytes
+                TotalBytes = $totalBytes
             }
         }
     }
@@ -755,6 +1655,9 @@ function Invoke-WingetAction {
         [string]$PackageId,
         [string]$Source,
         [string]$Version,
+        [int]$StallTimeoutSeconds = 90,
+        [int]$LowSpeedBytesPerSec = 51200,
+        [int]$LowSpeedSeconds = 45,
         [switch]$DryRun
     )
 
@@ -780,6 +1683,13 @@ function Invoke-WingetAction {
         $wingetArgs += @('--version', $Version)
     }
 
+    if (-not $DryRun -and -not [string]::IsNullOrWhiteSpace($script:InstallerNetworkConfig.ResolvedProxy)) {
+        if (Enable-WingetProxyIfNeeded) {
+            $wingetArgs += @('--proxy', $script:InstallerNetworkConfig.ResolvedProxy)
+            Write-Log -Message ((ConvertFrom-Utf8Base64String -Value 'd2luZ2V0IOWwhumAmui/h+acrOacuuS7o+eQhuS4i+i9ve+8mnswfQ==') -f $script:InstallerNetworkConfig.ResolvedProxy)
+        }
+    }
+
     if ($DryRun) {
         Write-Log -Message ((ConvertFrom-Utf8Base64String -Value 'W+a8lOe7g10gd2luZ2V0IHswfSB7MX0=') -f $Action, $PackageId)
         return
@@ -802,7 +1712,15 @@ function Invoke-WingetAction {
     $lastWingetLine = $null
     $lastWingetProgressPercent = -1
     $sawSuccessfulInstallOutput = $false
-    $successfulInstallPattern = '(?i)Successfully installed|Installation successful|已成功安装|安装成功'
+    $successfulInstallPattern = '(?i)Successfully installed|Installation successful|\u5df2\u6210\u529f\u5b89\u88c5|\u5b89\u88c5\u6210\u529f'
+    $installPhasePattern = '(?i)Successfully verified installer hash|Starting package install|\u5df2\u6210\u529f\u9a8c\u8bc1\u5b89\u88c5\u7a0b\u5e8f\u54c8\u5e0c|\u6b63\u5728\u542f\u52a8\u7a0b\u5e8f\u5305\u5b89\u88c5'
+    $installPhaseStarted = $false
+    $lastProgressAt = Get-Date
+    $lastDoneBytes = [int64]-1
+    $speedWindowAt = Get-Date
+    $speedWindowBytes = [int64]0
+    $lowSpeedSince = $null
+    $stallFailureReason = $null
     $successSeenAt = $null
     $exitCode = $null
 
@@ -819,20 +1737,78 @@ function Invoke-WingetAction {
                 $lines = @(Get-AppendedTextLines -Path $entry.Path -Offset $entry.Offset -PendingLine $entry.Pending)
                 if (($Action -eq 'install') -and (-not $sawSuccessfulInstallOutput) -and @($lines | Where-Object { $_ -match $successfulInstallPattern }).Count -gt 0) {
                     $sawSuccessfulInstallOutput = $true
+                    $installPhaseStarted = $true
                     $successSeenAt = Get-Date
+                }
+                if ((-not $installPhaseStarted) -and @($lines | Where-Object { $_ -match $installPhasePattern }).Count -gt 0) {
+                    $installPhaseStarted = $true
+                }
+                foreach ($line in $lines) {
+                    $pInfo = Get-WingetProgressInfo -Line $line
+                    if ($null -ne $pInfo) {
+                        if ($null -ne $pInfo.DoneBytes) {
+                            if ([int64]$pInfo.DoneBytes -gt $lastDoneBytes) {
+                                if ($lastDoneBytes -lt 0) {
+                                    $speedWindowAt = Get-Date
+                                    $speedWindowBytes = [int64]$pInfo.DoneBytes
+                                }
+                                $lastDoneBytes = [int64]$pInfo.DoneBytes
+                                $lastProgressAt = Get-Date
+                            }
+                        }
+                        elseif ($pInfo.Percent -gt $lastWingetProgressPercent) {
+                            $lastProgressAt = Get-Date
+                        }
+                    }
                 }
                 Write-WingetOutputLines -Lines $lines -LastLine ([ref]$lastWingetLine) -LastProgressPercent ([ref]$lastWingetProgressPercent) -Emitted ([ref]$sawOutput) -Action $Action -PackageId $PackageId
             }
 
+            $now = Get-Date
             if ($sawOutput) {
-                $lastHeartbeat = Get-Date
+                $lastHeartbeat = $now
             }
-            elseif (((Get-Date) - $lastHeartbeat).TotalSeconds -ge 15) {
+            elseif (($now - $lastHeartbeat).TotalSeconds -ge 15) {
                 Write-OperationProgress -Label 'winget' -Percent $null -Detail ((ConvertFrom-Utf8Base64String -Value 'd2luZ2V0IHswfSB7MX0g5LuN5Zyo6L+Q6KGMLi4u') -f $Action, $PackageId)
-                $lastHeartbeat = Get-Date
+                $lastHeartbeat = $now
             }
 
-            if ($sawSuccessfulInstallOutput -and $null -ne $successSeenAt -and (-not $process.HasExited) -and ((Get-Date) - $successSeenAt).TotalSeconds -ge 20) {
+            if (-not $installPhaseStarted -and -not $process.HasExited) {
+                if ($StallTimeoutSeconds -gt 0 -and (($now - $lastProgressAt).TotalSeconds -ge $StallTimeoutSeconds)) {
+                    $stallFailureReason = (ConvertFrom-Utf8Base64String -Value 'd2luZ2V0IOS4i+i9veWBnOa7nui2hei/hyB7MH0g56eS77yM5q2j5Zyo5Lit5q2i5bm25YiH5o2i6auY6YCf6ZWc5YOPL+WbnumAgOa6kO+8mnsxfQ==') -f $StallTimeoutSeconds, $PackageId
+                    Write-Log -Level 'WARN' -Message $stallFailureReason
+                    Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+                    break
+                }
+
+                if ($lastDoneBytes -ge 0 -and $LowSpeedBytesPerSec -gt 0 -and $LowSpeedSeconds -gt 0) {
+                    $windowSec = ($now - $speedWindowAt).TotalSeconds
+                    if ($windowSec -ge 10.0) {
+                        $deltaBytes = [Math]::Max([int64]0, ($lastDoneBytes - $speedWindowBytes))
+                        $rateBps = $deltaBytes / $windowSec
+                        if ($rateBps -lt $LowSpeedBytesPerSec) {
+                            if ($null -eq $lowSpeedSince) {
+                                $lowSpeedSince = $speedWindowAt
+                            }
+                            elseif (($now - $lowSpeedSince).TotalSeconds -ge $LowSpeedSeconds) {
+                                $rateText = Format-TransferSpeed -BytesPerSec $rateBps
+                                if ([string]::IsNullOrWhiteSpace($rateText)) { $rateText = '0 B/s' }
+                                $stallFailureReason = (ConvertFrom-Utf8Base64String -Value 'd2luZ2V0IOS4i+i9veaMgee7rei/h+aFou+8iOe6piB7MH3vvInvvIzmraPlnKjkuK3mraLlubbliIfmjaLpq5jpgJ/plZzlg48v5Zue6YCA5rqQ77yaezF9') -f $rateText, $PackageId
+                                Write-Log -Level 'WARN' -Message $stallFailureReason
+                                Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+                                break
+                            }
+                        }
+                        else {
+                            $lowSpeedSince = $null
+                        }
+                        $speedWindowAt = $now
+                        $speedWindowBytes = $lastDoneBytes
+                    }
+                }
+            }
+
+            if ($sawSuccessfulInstallOutput -and $null -ne $successSeenAt -and (-not $process.HasExited) -and (($now - $successSeenAt).TotalSeconds -ge 20)) {
                 Write-Log -Level 'WARN' -Message ((ConvertFrom-Utf8Base64String -Value 'd2luZ2V0IOW3suaKpeWRiuWujOaIkOS9hui/m+eoi+acqumAgOWHuu+8jOato+WcqOaUtuWwvu+8mnswfQ==') -f $PackageId)
                 Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
                 $exitCode = 0
@@ -844,6 +1820,10 @@ function Invoke-WingetAction {
                 $process.Refresh()
             }
         } while (-not $process.HasExited)
+
+        if (-not [string]::IsNullOrWhiteSpace($stallFailureReason)) {
+            throw $stallFailureReason
+        }
 
         foreach ($entry in @(
                 @{ Path = $stdoutPath; Offset = ([ref]$stdoutOffset); Pending = ([ref]$stdoutPending) },
@@ -1309,9 +2289,38 @@ function Get-WingetPackageLatestVersion {
     if (-not [string]::IsNullOrWhiteSpace($Source)) {
         $wingetArgs += @('--source', $Source)
     }
+    if (-not [string]::IsNullOrWhiteSpace($script:InstallerNetworkConfig.ResolvedProxy) -and (Enable-WingetProxyIfNeeded)) {
+        $wingetArgs += @('--proxy', $script:InstallerNetworkConfig.ResolvedProxy)
+    }
 
-    $output = (& winget @wingetArgs 2>$null | Out-String)
-    if ($LASTEXITCODE -ne 0) {
+    $output = ''
+    $showExitCode = 1
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'winget.exe'
+        $psi.Arguments = ($wingetArgs | ForEach-Object { if ($_ -match '\s') { '"{0}"' -f $_ } else { $_ } }) -join ' '
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit(25000)) {
+            try { $proc.Kill() } catch { }
+            $script:WingetShowCache[$cacheKey] = $null
+            return $null
+        }
+        $proc.WaitForExit()
+        $showExitCode = $proc.ExitCode
+        $output = $stdoutTask.Result
+    }
+    catch {
+        $script:WingetShowCache[$cacheKey] = $null
+        return $null
+    }
+    if ($showExitCode -ne 0) {
         $script:WingetShowCache[$cacheKey] = $null
         return $null
     }
@@ -1872,8 +2881,29 @@ function Install-AppFromDefinition {
     }
 
     $fallback = Get-ObjectPropertyValue -Object $Definition -Name 'fallback'
+    $cnMirror = Get-ObjectPropertyValue -Object $Definition -Name 'cnMirror'
+    $hasCnMirrorHelper = $null -ne (Get-Command -Name 'Install-AppFromCnMirror' -ErrorAction SilentlyContinue)
+    $useMirrorFirst = $false
+    if ($null -ne (Get-Command -Name 'Get-InstallerNetworkState' -ErrorAction SilentlyContinue)) {
+        $useMirrorFirst = [bool](Get-InstallerNetworkState).UseMirror
+    }
+    $cnMirrorTried = $false
     $primaryFailure = $null
     $fallbackFailures = New-Object System.Collections.Generic.List[string]
+
+    if ($useMirrorFirst -and $null -ne $cnMirror -and $hasCnMirrorHelper) {
+        $cnMirrorTried = $true
+        try {
+            $mirrorResult = Install-AppFromCnMirror -Definition $Definition -DownloadsRoot $downloadsRoot -DryRun:$DryRun
+            if ($null -ne $mirrorResult) {
+                return $mirrorResult
+            }
+        }
+        catch {
+            [void]$fallbackFailures.Add(('cn-mirror: {0}' -f $_.Exception.Message))
+            Write-Log -Level 'WARN' -Message ((ConvertFrom-Utf8Base64String -Value '5Zu95YaF6ZWc5YOP5a6J6KOFIHswfSDlpLHotKXvvIzlsIblm57pgIDliLDlhbbku5bmnaXmupDvvJp7MX0=') -f $Definition.name, $_.Exception.Message)
+        }
+    }
 
     switch ($Definition.strategy) {
         'winget' {
@@ -2037,6 +3067,20 @@ function Install-AppFromDefinition {
         }
     }
 
+    if (-not $cnMirrorTried -and $null -ne $cnMirror -and $hasCnMirrorHelper) {
+        $cnMirrorTried = $true
+        try {
+            $mirrorResult = Install-AppFromCnMirror -Definition $Definition -DownloadsRoot $downloadsRoot -DryRun:$DryRun
+            if ($null -ne $mirrorResult) {
+                return $mirrorResult
+            }
+        }
+        catch {
+            [void]$fallbackFailures.Add(('cn-mirror: {0}' -f $_.Exception.Message))
+            Write-Log -Level 'WARN' -Message ((ConvertFrom-Utf8Base64String -Value '5Zu95YaF6ZWc5YOP5a6J6KOFIHswfSDlpLHotKXvvIzlsIblm57pgIDliLDlhbbku5bmnaXmupDvvJp7MX0=') -f $Definition.name, $_.Exception.Message)
+        }
+    }
+
     if ($null -eq $fallback) {
         if (-not [string]::IsNullOrWhiteSpace([string]$primaryFailure)) {
             throw ('{0} has no fallback package; primary source failed: {1}' -f $Definition.name, $primaryFailure)
@@ -2070,6 +3114,7 @@ function Install-AppFromDefinition {
             $releaseRepo = [string](Get-ObjectPropertyValue -Object $fallback -Name 'releaseRepo')
             $releaseTag = [string](Get-ObjectPropertyValue -Object $fallback -Name 'releaseTag')
             $assetName = $fallbackReleaseAsset
+            $fallbackSha256 = [string](Get-ObjectPropertyValue -Object $fallback -Name 'sha256' -Default '')
             $minimumVersion = [string](Get-ObjectPropertyValue -Object $Definition -Name 'minimumVersion')
             if (-not [string]::IsNullOrWhiteSpace($minimumVersion)) {
                 $comparison = Compare-VersionStrings -LeftVersion (Get-FallbackReleaseAssetVersion -Definition $Definition) -RightVersion $minimumVersion
@@ -2080,7 +3125,12 @@ function Install-AppFromDefinition {
             $url = Get-GitHubReleaseAssetDownloadUrl -Repo $releaseRepo -Tag $releaseTag -AssetName $assetName
             $destination = Join-Path $downloadsRoot $assetName
 
-            Invoke-DownloadFile -Url $url -DestinationPath $destination -DryRun:$DryRun | Out-Null
+            $downloadParams = @{ Url = $url; DestinationPath = $destination; DryRun = $DryRun }
+            $downloadCmd = Get-Command -Name 'Invoke-DownloadFile' -ErrorAction SilentlyContinue
+            if (-not [string]::IsNullOrWhiteSpace($fallbackSha256) -and $null -ne $downloadCmd -and $downloadCmd.Parameters.ContainsKey('ExpectedSha256')) {
+                $downloadParams.ExpectedSha256 = $fallbackSha256
+            }
+            Invoke-DownloadFile @downloadParams | Out-Null
             Install-DownloadedPackage `
                 -PackagePath $destination `
                 -InstallerType ([string](Get-ObjectPropertyValue -Object $fallback -Name 'installerType')) `
@@ -6484,6 +7534,11 @@ Export-ModuleMember -Function @(
     'Write-Log',
     'Test-IsAdministrator',
     'ConvertTo-ArgumentTokens',
+    'ConvertTo-NormalizedProxyUrl',
+    'Get-DetectedProxyConfiguration',
+    'Get-InstallerNetworkState',
+    'Initialize-InstallerNetwork',
+    'Invoke-DownloadFile',
     'Get-AppManifest',
     'Get-SelectedApps',
     'Get-AppInstallDecision',

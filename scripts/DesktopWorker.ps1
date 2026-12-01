@@ -43,12 +43,12 @@ function Send-DesktopEvent {
 }
 
 function Get-DesktopBundlePath {
-    param([bool]$Refresh)
+    param([bool]$Refresh, [string]$NetworkMode = 'auto', [string]$Proxy = '')
     # Reuse the launcher's atomic downloader, without running its entry point.
     $tokens = $null; $errors = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'bootstrap.ps1'), [ref]$tokens, [ref]$errors)
     foreach ($node in $ast.EndBlock.Statements) {
-        if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('Ensure-BootstrapDirectory','Invoke-BootstrapDownloadFile','ConvertFrom-BootstrapUtf8Base64String')) {
+        if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('Ensure-BootstrapDirectory','Get-BootstrapProxyUrl','Invoke-BootstrapDownloadFile','ConvertFrom-BootstrapUtf8Base64String')) {
             . ([scriptblock]::Create($node.Extent.Text))
         }
     }
@@ -112,9 +112,20 @@ function Get-DesktopProviderState {
     try { $existing = Get-CcSwitchProviderByName -ProviderName $Name; return @{status=$(if ($existing) {'exists'} else {'missing'});name=$Name} }
     catch { return @{status='unknown';name=$Name;message='Unable to read CC Switch configuration. Retry or choose explicit import.'} }
 }
+function Resolve-DesktopNetwork {
+    param($Options, [switch]$Probe)
+    $rawMode = [string](Get-DesktopValue $Options 'networkMode' '')
+    if ([string]::IsNullOrWhiteSpace($rawMode)) { $rawMode = [string]$env:VIBE_CODING_NETWORK_MODE }
+    if ([string]::IsNullOrWhiteSpace($rawMode)) { $rawMode = 'auto' }
+    $modeNormalized = $rawMode.Trim().ToLowerInvariant()
+    if ($modeNormalized -notin @('auto','direct','mirror')) { throw ('Invalid network mode: ' + $rawMode) }
+    $rawProxy = [string](Get-DesktopValue $Options 'proxy' '')
+    if ([string]::IsNullOrWhiteSpace($rawProxy)) { $rawProxy = [string]$env:VIBE_CODING_PROXY }
+    return (Initialize-InstallerNetwork -Mode $modeNormalized -Proxy $rawProxy -SkipProbe:(-not $Probe.IsPresent) -Force:$Probe.IsPresent -Quiet:(-not $Probe.IsPresent))
+}
 function Resolve-DesktopComponents {
-    param([string[]]$Ids)
-    $zipPath = Get-DesktopBundlePath -Refresh:$false
+    param([string[]]$Ids, [string]$NetworkMode = 'auto', [string]$Proxy = '')
+    $zipPath = Get-DesktopBundlePath -Refresh:$false -NetworkMode $NetworkMode -Proxy $Proxy
     $inventory = Get-SkillBundleInventory -ZipPath $zipPath
     $emptyStatus = [pscustomobject]@{Skills=@();Mcp=@();Prereqs=@()}
     $items = @(Get-DesktopExtensionItems -Inventory $inventory -Status $emptyStatus)
@@ -133,15 +144,22 @@ try {
     try { $plan = $inputReader.ReadToEnd() | ConvertFrom-Json } finally { $inputReader.Dispose() }
     $runId = [string]$plan.runId
     $mode = [string]$plan.mode
-    if ($mode -notin @('describe','provider-check','check','install','extensions','install-components','execute')) { throw 'Unsupported operation.' }
+    if ($mode -notin @('describe','provider-check','network-check','check','install','extensions','install-components','execute')) { throw 'Unsupported operation.' }
     Import-Module (Join-Path $root 'modules/common.psm1') -Force -DisableNameChecking
     $manifest = Get-AppManifest -ManifestPath (Join-Path $root 'manifest/apps.json')
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if ($mode -eq 'describe') { Send-DesktopEvent @{type='catalog';protocolVersion=2;apps=@($manifest.apps);provider=Get-CodexProviderDefaults;isAdmin=$isAdmin}; exit 0 }
+    if ($mode -eq 'describe') {
+        $initialNet = Resolve-DesktopNetwork -Options (Get-DesktopValue $plan 'options')
+        Send-DesktopEvent @{type='catalog';protocolVersion=2;apps=@($manifest.apps);provider=Get-CodexProviderDefaults;isAdmin=$isAdmin;network=$initialNet}; exit 0
+    }
     if ($mode -eq 'provider-check') {
         $name = [string](Get-DesktopValue $plan.provider 'name' '')
         if ([string]::IsNullOrWhiteSpace($name)) { throw 'Provider name is required.' }
         Send-DesktopEvent @{type='catalog';providerState=(Get-DesktopProviderState $name)}; exit 0
+    }
+    if ($mode -eq 'network-check') {
+        $checkedNet = Resolve-DesktopNetwork -Options (Get-DesktopValue $plan 'options') -Probe
+        Send-DesktopEvent @{type='catalog';network=$checkedNet}; exit 0
     }
     $secret = [string](Get-DesktopValue (Get-DesktopValue $plan 'provider') 'apiKey' '')
     $warnings = [Collections.Generic.List[string]]::new()
@@ -153,9 +171,13 @@ try {
         & $emitLine $Event $runId $secret
     }.GetNewClosure()
     Set-InstallerEventSink -Sink $eventSink -StopPath $StopPath
+    $planOptions = Get-DesktopValue $plan 'options'
     if ($mode -eq 'extensions') {
         Send-DesktopEvent @{type='phase';phase='extensions'}
-        $zipPath = Get-DesktopBundlePath -Refresh:([bool](Get-DesktopValue $plan 'refreshBundle' $false))
+        $refreshRequested = [bool](Get-DesktopValue $plan 'refreshBundle' $false)
+        $netState = Resolve-DesktopNetwork -Options $planOptions -Probe:$refreshRequested
+        Send-DesktopEvent @{type='network-status';network=$netState}
+        $zipPath = Get-DesktopBundlePath -Refresh:$refreshRequested -NetworkMode $netState.Mode -Proxy $netState.ResolvedProxy
         $inventory = Get-SkillBundleInventory -ZipPath $zipPath
         $status = Get-SkillBundleComponentStatus -ZipPath $zipPath
         $items = @(Get-DesktopExtensionItems -Inventory $inventory -Status $status)
@@ -173,7 +195,9 @@ try {
     if ($mode -ne 'check' -and -not $dryRun -and -not $isAdmin) { throw 'Administrator privileges are required. Reopen through the launcher.' }
     # Validate every part of a combined plan before any installation or configuration write.
     $apps = @(if ($keys.Count) { Get-SelectedApps -Apps $manifest.apps -Only $keys | Sort-Object order })
-    $options = Get-DesktopValue $plan 'options'
+    $options = $planOptions
+    $netState = Resolve-DesktopNetwork -Options $options -Probe:((-not $dryRun) -and ($mode -ne 'check'))
+    Send-DesktopEvent @{type='network-status';network=$netState}
     foreach ($flag in @('replacementConfirmed','launchSkillsManager')) {
         if ((Get-DesktopValue $options $flag $false) -isnot [bool]) { throw ('Invalid boolean import option: ' + $flag) }
     }
@@ -184,7 +208,7 @@ try {
     if ($orphanPolicy -notin @('preserve','backup') -or $foreignPolicy -notin @('preserve','replace','rename') -or $scenarioMode -notin @('skip','default','custom')) { throw 'Invalid extension import policy.' }
     if ($ids.Count -and $scenarioMode -eq 'custom' -and [string]::IsNullOrWhiteSpace($scenarioName)) { throw 'Enter a custom Skills Manager scenario name.' }
     if ($ids.Count -and -not $dryRun -and ($orphanPolicy -eq 'backup' -or $foreignPolicy -eq 'replace') -and -not [bool](Get-DesktopValue $options 'replacementConfirmed' $false)) { throw 'Confirm the backup and replacement policy before installation.' }
-    $selection = if ($ids.Count) { Resolve-DesktopComponents $ids } else { $null }
+    $selection = if ($ids.Count) { Resolve-DesktopComponents $ids $netState.Mode $netState.ResolvedProxy } else { $null }
     $provider = $null; $reuseProvider = $false
     if ($configureProvider -and $mode -ne 'check') {
         $name = [string](Get-DesktopValue $plan.provider 'name' '')

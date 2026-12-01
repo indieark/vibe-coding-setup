@@ -88,6 +88,9 @@ Assert-True ($describe.ExitCode -eq 0) ('Describe should succeed. Worker stdout:
 $catalog = $describe.Events | Where-Object type -eq 'catalog'
 Assert-True ($catalog.apps.Count -eq 8) 'Catalog reads the real manifest'
 Assert-True ($catalog.provider.Model -eq 'gpt-6.1-sol') 'Catalog reuses provider defaults'
+Assert-True ($null -ne $catalog.network -and $catalog.network.Mode -eq 'auto') 'Catalog exposes initial network state'
+$invalidNet = Run-Worker @{mode='execute';appKeys=@('nodejs');dryRun=$true;configureProvider=$false;provider=@{};options=@{networkMode='invalid-mode'}}
+Assert-True ($invalidNet.ExitCode -eq 1 -and @($invalidNet.Events | Where-Object type -eq 'app-start').Count -eq 0) 'Invalid networkMode is rejected before execution'
 $previousInputEncoding = [Console]::InputEncoding
 try {
     [Console]::InputEncoding = [Text.UTF8Encoding]::new($true)
@@ -180,12 +183,12 @@ Assert-True $routeResults[1].DryRunOnly 'Explicit GUI dry-run forwards the enfor
 if (-not $SkipBinary) {
     foreach ($launcher in @('bootstrap.cmd','vibe-coding-setup.cmd')) {
         $output = & (Join-Path $root $launcher) -GuiCheck | Out-String
-        Assert-True ($LASTEXITCODE -eq 0 -and $output.Contains('IndieArkSetup-0.2.3.exe')) ($launcher + ' resolves to the local GUI')
+        Assert-True ($LASTEXITCODE -eq 0 -and $output.Contains('IndieArkSetup-0.2.4.exe')) ($launcher + ' resolves to the local GUI')
     }
     $safeOutput = & (Join-Path $root 'bootstrap.cmd') -GuiCheck -DryRun | Out-String
     $safeMetadata = ($safeOutput -split "`r?`n" | Where-Object { $_.StartsWith('{') } | Select-Object -Last 1) | ConvertFrom-Json
     Assert-True ($safeMetadata.DryRunOnly -and -not $safeMetadata.RequiresElevation) 'Safe GUI routing never requests installation privileges'
-    $exe = Join-Path $root 'desktop\bin\IndieArkSetup-0.2.3.exe'
+    $exe = Join-Path $root 'desktop\bin\IndieArkSetup-0.2.4.exe'
     $report = Join-Path $scratch 'binary-smoke.json'
     $process = Start-Process -FilePath $exe -ArgumentList @('--smoke-test',('"' + $report + '"')) -WindowStyle Hidden -PassThru
     if (-not $process.WaitForExit(60000)) { $process.Kill(); throw 'Binary smoke test timed out' }

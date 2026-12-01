@@ -284,9 +284,9 @@ function Remove-ReleaseAsset {
 
 function Get-NodeInstaller {
     $index = Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json'
-    $release = @($index | Where-Object { $_.files -contains 'win-x64-msi' } | Select-Object -First 1)
+    $release = @($index | Where-Object { $_.version -match '^v\d+\.\d+\.\d+$' -and ($_.files -contains 'win-x64-msi') } | Select-Object -First 1)
     if ($release.Count -eq 0) {
-        throw 'Could not resolve latest Node.js win-x64 MSI release.'
+        throw 'Could not resolve latest stable Node.js win-x64 MSI release.'
     }
 
     $version = $release[0].version
@@ -384,6 +384,56 @@ function Get-GitHubInstaller {
         DownloadHeaders = $downloadHeaders
         SourceAsset = $sourceAsset
     }
+}
+
+function Get-ReleaseAssetSha256 {
+    param($Asset)
+
+    if ($null -eq $Asset) {
+        return ''
+    }
+
+    if ($Asset.PSObject.Properties.Name -contains 'digest') {
+        $digest = [string]$Asset.digest
+        if ($digest -match '^sha256:(?<hex>[0-9a-fA-F]{64})$') {
+            return $Matches['hex'].ToLowerInvariant()
+        }
+    }
+
+    return ''
+}
+
+function Set-ManifestAssetSha256 {
+    param(
+        [Parameter(Mandatory=$true)]$Manifest,
+        [Parameter(Mandatory=$true)][string]$Key,
+        [AllowEmptyString()]
+        [string]$Sha256
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Sha256)) {
+        return $false
+    }
+
+    $app = @($Manifest.apps | Where-Object { $_.key -eq $Key } | Select-Object -First 1)
+    if ($app.Count -eq 0 -or -not ($app[0].PSObject.Properties.Name -contains 'fallback') -or $null -eq $app[0].fallback) {
+        return $false
+    }
+
+    $normalized = $Sha256.Trim().ToLowerInvariant()
+    $current = if ($app[0].fallback.PSObject.Properties.Name -contains 'sha256') { [string]$app[0].fallback.sha256 } else { '' }
+    if ($current -ne $normalized) {
+        Write-Step ('Manifest {0} sha256: {1}' -f $Key, $normalized)
+        if ($app[0].fallback.PSObject.Properties.Name -contains 'sha256') {
+            $app[0].fallback.sha256 = $normalized
+        }
+        else {
+            $app[0].fallback | Add-Member -NotePropertyName 'sha256' -NotePropertyValue $normalized -Force
+        }
+        return $true
+    }
+
+    return $false
 }
 
 function Set-ManifestAssetName {
@@ -561,15 +611,18 @@ try {
             }
         }
 
+        $resolvedSha256 = ''
         if ($needsUpload) {
             $downloadPath = Join-Path $tempDir $desiredName
             $downloadHeaders = if ($desired.PSObject.Properties.Name -contains 'DownloadHeaders') { $desired.DownloadHeaders } else { $null }
             Save-UrlToFile -Uri $desired.DownloadUrl -Path $downloadPath -Headers $downloadHeaders
+            $resolvedSha256 = Get-FileSha256 -Path $downloadPath
             Upload-ReleaseAsset -Release $release -AssetPath $downloadPath -AssetName $desiredName
             $updatedCount++
         }
         else {
             Write-Step ('Release asset is current: {0}' -f $desiredName)
+            $resolvedSha256 = Get-ReleaseAssetSha256 -Asset $existing[0]
         }
 
         if ($needsUpload -or $existing.Count -gt 0) {
@@ -580,6 +633,9 @@ try {
 
         if ($item.ContainsKey('ManifestPath') -and -not [string]::IsNullOrWhiteSpace([string]$item['ManifestPath'])) {
             $manifestChanged = (Set-ManifestAssetName -Manifest $manifest -Key $item['Key'] -PropertyPath $item['ManifestPath'] -AssetName $desiredName) -or $manifestChanged
+            if ($item['ManifestPath'] -eq 'fallback.releaseAsset' -and -not [string]::IsNullOrWhiteSpace($resolvedSha256)) {
+                $manifestChanged = (Set-ManifestAssetSha256 -Manifest $manifest -Key $item['Key'] -Sha256 $resolvedSha256) -or $manifestChanged
+            }
         }
         $readmeChanged = (Set-ReadmeAssetName -ReadmeText ([ref]$readmeText) -AssetPattern $existingAssetPattern -AssetName $desiredName) -or $readmeChanged
     }

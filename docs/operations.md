@@ -132,6 +132,14 @@ TUI 首屏包含三类入口：
 .\bootstrap.cmd -DryRun
 ```
 
+指定网络模式或本地 HTTP 代理（默认 `-NetworkMode auto`，自动探测系统代理与 GitHub 连通性；未开 TUN 仅开系统代理时也会自动透传给 `winget` 与下载器）：
+
+```powershell
+.\bootstrap.cmd -NetworkMode mirror
+.\bootstrap.cmd -Proxy http://127.0.0.1:7890
+.\bootstrap.cmd -NetworkMode direct -Proxy none
+```
+
 命令模式默认行为：
 
 - 默认只安装 manifest 中未标记 `defaultInstall: false` 的应用；Skills Manager 可在自定义模式的软件入口选装，或通过 `-Only skills-manager` 安装。

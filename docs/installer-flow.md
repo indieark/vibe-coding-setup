@@ -57,7 +57,13 @@ manifest 可用 `minimumVersion` 设置安全版本下限。带下限的 winget 
 
 ## 主来源和回退来源
 
-安装器优先使用 manifest 中定义的主来源。主来源失败后，会先做一次 post-check；只有仍无法确认安装成功，才继续 fallback。
+安装器在执行安装前会进行网络环境与代理检测（`-NetworkMode auto|direct|mirror`，`-Proxy <url|none>`）：
+
+1. **代理自动探测与透传**：依次识别显式 `-Proxy`、`HTTPS_PROXY` / `HTTP_PROXY` 环境变量和 Windows 用户系统代理（`HKCU\...\Internet Settings`），通过 800ms TCP 探活忽略已关闭的残留代理；UAC 提权时自动透传已检测到的代理。管理员模式下检测到可用代理时，按需开启 `winget settings --enable ProxyCommandLineOptions` 并传入 `--proxy`。
+2. **国内镜像与多源候选**：`auto` 模式探测 GitHub 连通性与延迟；若直连受阻或较慢（或显式 `-NetworkMode mirror`），`git` / `nodejs` / `python` / `vscode` 优先走 `manifest/apps.json` 声明的 `cnMirror`（`npmmirror.com` 镜像与微软 PRSS 节点，保留 `minimumVersion` 门禁），GitHub 资产按 `network.githubMirrors` 候选列表自动择优与回退。
+3. **低速/停滞熔断与校验**：`winget` 下载阶段停滞超过 90 秒或持续低速（连续 45 秒 `< 50 KB/s`）会自动中止并切换国内镜像或回退源；直链下载连接超时 15 秒、读写超时 30 秒、持续 30 秒 `< 50 KB/s` 自动切换下一个候选源并实时展示下载速率。`bootstrap-assets` 回退包存在 `fallback.sha256` 时先通过 SHA256 校验再落盘执行。
+
+安装器优先使用 manifest 中定义的主来源（或在国内镜像模式下优先 `cnMirror`）。主来源失败或熔断后，会先做一次 post-check；只有仍无法确认安装成功，才继续 `cnMirror` / fallback。
 
 当前支持的安装来源类型包括：
 

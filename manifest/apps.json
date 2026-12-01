@@ -1,4 +1,11 @@
 {
+  "network": {
+    "githubMirrors": [
+      "https://gh-proxy.com/",
+      "https://ghfast.top/",
+      "https://hk.gh-proxy.com/"
+    ]
+  },
   "apps": [
     {
       "key": "git",
@@ -16,10 +23,22 @@
         "registryDisplayName": "^Git$",
         "registryMatch": "regex"
       },
+      "cnMirror": {
+        "type": "npmmirror-git",
+        "indexUrl": "https://registry.npmmirror.com/-/binary/git-for-windows/",
+        "installerType": "exe",
+        "silentArgs": [
+          "/VERYSILENT",
+          "/NORESTART",
+          "/NOCANCEL",
+          "/SP-"
+        ]
+      },
       "fallback": {
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
         "releaseAsset": "Git-2.56.1-64-bit.exe",
+        "sha256": "c330c72e10b408cc39994bfefdb63542b0d93d21699325c3e0bd874af8a5a559",
         "installerType": "exe",
         "silentArgs": [
           "/VERYSILENT",
@@ -45,10 +64,18 @@
         "registryDisplayName": "^Node\\.js$",
         "registryMatch": "regex"
       },
+      "cnMirror": {
+        "type": "npmmirror-node",
+        "indexUrl": "https://npmmirror.com/mirrors/node/index.json",
+        "baseUrl": "https://npmmirror.com/mirrors/node",
+        "installerType": "msi",
+        "silentArgs": []
+      },
       "fallback": {
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
         "releaseAsset": "node-v27.0.0-alpha.0.2.0-x64.msi",
+        "sha256": "07e91d96d2c1053a645b8914b387ce43f7cce1434fd95ed4d64f1f8980aabffa",
         "installerType": "msi",
         "silentArgs": []
       }
@@ -79,10 +106,24 @@
           }
         ]
       },
+      "cnMirror": {
+        "type": "npmmirror-python",
+        "indexUrl": "https://registry.npmmirror.com/-/binary/python/",
+        "series": "3.14",
+        "installerType": "exe",
+        "silentArgs": [
+          "/quiet",
+          "InstallAllUsers=1",
+          "PrependPath=1",
+          "Include_test=0",
+          "Include_launcher=1"
+        ]
+      },
       "fallback": {
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
         "releaseAsset": "python-3.14.10-amd64.exe",
+        "sha256": "92480239264744fe0386a1bd8275786fefa126e3129e56a68e22b52c73329965",
         "installerType": "exe",
         "silentArgs": [
           "/quiet",
@@ -109,10 +150,22 @@
         "registryDisplayName": "Microsoft Visual Studio Code",
         "registryMatch": "contains"
       },
+      "cnMirror": {
+        "type": "direct-url",
+        "url": "https://update.code.visualstudio.com/latest/win32-x64-user/stable",
+        "fileName": "VSCodeUserSetup-x64-latest.exe",
+        "installerType": "exe",
+        "silentArgs": [
+          "/VERYSILENT",
+          "/NORESTART",
+          "/MERGETASKS=!runcode"
+        ]
+      },
       "fallback": {
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
         "releaseAsset": "VSCodeUserSetup-x64-1.148.0.exe",
+        "sha256": "45eaa6c8e032d0899ae0df14f65803287f682db3c306e0d9e8f66663a5d549b6",
         "installerType": "exe",
         "silentArgs": [
           "/VERYSILENT",
@@ -156,6 +209,7 @@
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
         "releaseAsset": "ChatGPT_x64.msi",
+        "sha256": "947752fe016a0f1c9861851524c2d88921652214204afc25d3dbcd09b8b8810f",
         "installerType": "msi",
         "silentArgs": []
       }
@@ -175,6 +229,7 @@
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
         "releaseAsset": "CC-Switch-v4.0.45-Windows.msi",
+        "sha256": "eb57b8c6caf61e51655382a09ce54066f8896610e6686ef256d23e1b1ad29302",
         "installerType": "msi",
         "silentArgs": []
       }
@@ -196,6 +251,7 @@
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
         "releaseAsset": "skills-manager_1.44.0_x64_en-US.msi",
+        "sha256": "66695b937342c5533ba0ddc35568ad9a7b0876852386982bb4ef710db65a1b18",
         "installerType": "msi",
         "silentArgs": []
       }

@@ -31,6 +31,9 @@ param(
     [string]$BootstrapSourceRoot,
     [string]$BootstrapAssetsRepo = 'indieark/vibe-coding-setup',
     [string]$BootstrapAssetsTag = 'bootstrap-assets',
+    [ValidateSet('auto', 'direct', 'mirror')]
+    [string]$NetworkMode = 'auto',
+    [string]$Proxy,
     [switch]$RefreshBootstrapDependencies,
     [switch]$BootstrapTuiResolved
 )
@@ -59,6 +62,7 @@ function ConvertTo-DisplaySource {
         '^filesystem$' { return (ConvertFrom-BootstrapUtf8Base64String -Value '5paH5Lu257O757uf') }
         '^precheck-skip$' { return (ConvertFrom-BootstrapUtf8Base64String -Value '6aKE5qOA5p+l6Lez6L+H') }
         '^winget$' { return 'winget' }
+        '^cn-mirror$' { return (ConvertFrom-BootstrapUtf8Base64String -Value '5Zu95YaF6ZWc5YOP') }
         '^winget-fallback$' { return (ConvertFrom-BootstrapUtf8Base64String -Value 'd2luZ2V0IOWbnumAgA==') }
         '^release-fallback$' { return (ConvertFrom-BootstrapUtf8Base64String -Value 'UmVsZWFzZSDlm57pgIA=') }
         '^uri-fallback$' { return (ConvertFrom-BootstrapUtf8Base64String -Value 'VVJJIOWbnumAgA==') }
@@ -434,65 +438,232 @@ function Write-BootstrapDownloadProgress {
     Write-BootstrapProgressLine -Line $line -Completed:$Completed
 }
 
+function Get-BootstrapProxyUrl {
+    param(
+        [AllowEmptyString()]
+        [string]$ExplicitProxy = ''
+    )
+
+    $normalize = {
+        param([string]$Raw)
+        if ([string]::IsNullOrWhiteSpace($Raw)) { return '' }
+        $t = $Raw.Trim().Trim('"').Trim("'")
+        if ($t -match '^(?i)(none|direct|off)$') { return 'none' }
+        if ($t -notmatch '^[A-Za-z][A-Za-z0-9+\-.]*://') { $t = 'http://' + $t }
+        $u = $null
+        if ([uri]::TryCreate($t, [System.UriKind]::Absolute, [ref]$u) -and $u.Scheme -in @('http', 'https') -and $u.Port -gt 0) {
+            return ('{0}://{1}:{2}' -f $u.Scheme.ToLowerInvariant(), $u.Host, $u.Port)
+        }
+        return ''
+    }
+
+    $testAlive = {
+        param([string]$ProxyUrl)
+        $u = $null
+        if (-not [uri]::TryCreate($ProxyUrl, [System.UriKind]::Absolute, [ref]$u)) { return $false }
+        $c = $null
+        try {
+            $c = New-Object System.Net.Sockets.TcpClient
+            $ar = $c.BeginConnect($u.Host, $u.Port, $null, $null)
+            if (-not $ar.AsyncWaitHandle.WaitOne(800, $false)) { return $false }
+            $c.EndConnect($ar)
+            return $true
+        }
+        catch { return $false }
+        finally { if ($c) { try { $c.Close() } catch { } } }
+    }
+
+    $exp = & $normalize $ExplicitProxy
+    if ($exp -eq 'none') { return 'none' }
+    if (-not [string]::IsNullOrWhiteSpace($exp)) { return $exp }
+
+    foreach ($envName in @('VIBE_CODING_PROXY', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy')) {
+        $v = & $normalize ([Environment]::GetEnvironmentVariable($envName))
+        if ($v -eq 'none') { return 'none' }
+        if (-not [string]::IsNullOrWhiteSpace($v) -and (& $testAlive $v)) { return $v }
+    }
+
+    try {
+        $regPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+        if (Test-Path -LiteralPath $regPath) {
+            $inet = Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue
+            if ($null -ne $inet -and $inet.PSObject.Properties['ProxyEnable'] -and [int]$inet.ProxyEnable -eq 1 -and $inet.PSObject.Properties['ProxyServer']) {
+                $rawSys = [string]$inet.ProxyServer
+                $chosen = ''
+                if ($rawSys -match '=') {
+                    foreach ($scheme in @('https', 'http')) {
+                        if ($rawSys -match ('(?:^|;)\s*{0}=([^;]+)' -f $scheme)) {
+                            $chosen = & $normalize $Matches[1]
+                            if (-not [string]::IsNullOrWhiteSpace($chosen) -and $chosen -ne 'none') { break }
+                        }
+                    }
+                }
+                else {
+                    $chosen = & $normalize $rawSys
+                }
+                if (-not [string]::IsNullOrWhiteSpace($chosen) -and $chosen -ne 'none' -and (& $testAlive $chosen)) {
+                    return $chosen
+                }
+            }
+        }
+    }
+    catch { }
+
+    return ''
+}
+
 function Invoke-BootstrapDownloadFile {
     param(
         [Parameter(Mandatory)]
         [string]$Uri,
         [Parameter(Mandatory)]
-        [string]$OutFile
+        [string]$OutFile,
+        [int]$ConnectTimeoutMs = 15000,
+        [int]$ReadWriteTimeoutMs = 30000,
+        [int]$MinSpeedBytesPerSec = 51200,
+        [int]$LowSpeedSeconds = 30,
+        [switch]$NoMirrorFallback
     )
 
     Ensure-BootstrapDirectory -Path (Split-Path -Parent $OutFile)
-    $response = $null
-    $inputStream = $null
-    $outputStream = $null
-    $pendingPath = '{0}.{1}.download' -f $OutFile, [guid]::NewGuid().ToString('N')
     try {
-        $request = [System.Net.HttpWebRequest]::Create($Uri)
-        $request.AllowAutoRedirect = $true
-        $request.UserAgent = 'VibeCodingSetup/1.0'
-        $request.Timeout = 120000
-        $request.ReadWriteTimeout = 120000
-        $response = $request.GetResponse()
-        $totalBytes = [int64]$response.ContentLength
-        $inputStream = $response.GetResponseStream()
-        $outputStream = [System.IO.File]::Open($pendingPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-        $buffer = New-Object byte[] 1048576
-        $downloadedBytes = [int64]0
-        $lastProgressPercent = -1
-        $detail = Split-Path -Leaf $OutFile
-        $downloadLabel = ConvertFrom-BootstrapUtf8Base64String -Value '5LiL6L29'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    }
+    catch {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    }
 
-        do {
-            $readBytes = $inputStream.Read($buffer, 0, $buffer.Length)
-            if ($readBytes -gt 0) {
-                $outputStream.Write($buffer, 0, $readBytes)
-                $downloadedBytes += $readBytes
+    $parsedUri = $null
+    $isLoopback = ([uri]::TryCreate($Uri, [System.UriKind]::Absolute, [ref]$parsedUri) -and ($parsedUri.Host -in @('127.0.0.1', 'localhost', '::1')))
+    $proxyVar = Get-Variable -Name 'Proxy' -ErrorAction SilentlyContinue
+    $explicitProxy = if ($null -ne $proxyVar) { [string]$proxyVar.Value } else { '' }
+    $netModeVar = Get-Variable -Name 'NetworkMode' -ErrorAction SilentlyContinue
+    $effectiveNetMode = if ($null -ne $netModeVar -and -not [string]::IsNullOrWhiteSpace([string]$netModeVar.Value)) { ([string]$netModeVar.Value).ToLowerInvariant() } else { 'auto' }
+    $resolvedProxy = if ($isLoopback) { '' } else { Get-BootstrapProxyUrl -ExplicitProxy $explicitProxy }
 
-                if ($totalBytes -gt 0) {
+    $candidates = @($Uri)
+    if (-not $isLoopback -and -not $NoMirrorFallback.IsPresent -and $Uri -match '^https://(github\.com|raw\.githubusercontent\.com)/') {
+        $mirrorUrls = @(
+            'https://gh-proxy.com/' + $Uri,
+            'https://ghfast.top/' + $Uri,
+            'https://hk.gh-proxy.com/' + $Uri
+        )
+        if ($effectiveNetMode -eq 'mirror') {
+            $candidates = @($mirrorUrls + @($Uri))
+        }
+        else {
+            $candidates = @(@($Uri) + $mirrorUrls)
+        }
+    }
+
+    $detail = Split-Path -Leaf $OutFile
+    $downloadLabel = ConvertFrom-BootstrapUtf8Base64String -Value '5LiL6L29'
+    $lastError = $null
+
+    for ($idx = 0; $idx -lt $candidates.Count; $idx++) {
+        $candidateUri = [string]$candidates[$idx]
+        $isMirror = ($candidateUri -ne $Uri)
+        $response = $null
+        $inputStream = $null
+        $outputStream = $null
+        $pendingPath = '{0}.{1}.download' -f $OutFile, [guid]::NewGuid().ToString('N')
+        try {
+            $request = [System.Net.HttpWebRequest]::Create($candidateUri)
+            $request.AllowAutoRedirect = $true
+            $request.UserAgent = 'VibeCodingSetup/1.0'
+            $request.Timeout = $ConnectTimeoutMs
+            $request.ReadWriteTimeout = $ReadWriteTimeoutMs
+            if ($isLoopback -or $isMirror -or $resolvedProxy -eq 'none') {
+                $request.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
+            }
+            elseif (-not [string]::IsNullOrWhiteSpace($resolvedProxy)) {
+                $request.Proxy = New-Object System.Net.WebProxy($resolvedProxy)
+            }
+            $response = $request.GetResponse()
+            $totalBytes = [int64]$response.ContentLength
+            $inputStream = $response.GetResponseStream()
+            if ($inputStream.CanTimeout) {
+                $inputStream.ReadTimeout = $ReadWriteTimeoutMs
+            }
+            $outputStream = [System.IO.File]::Open($pendingPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            $buffer = New-Object byte[] 65536
+            $downloadedBytes = [int64]0
+            $lastProgressPercent = -1
+            $lastProgressAt = [DateTime]::UtcNow
+            $windowStartAt = [DateTime]::UtcNow
+            $windowStartBytes = [int64]0
+            $lowSpeedSince = $null
+
+            do {
+                $readBytes = $inputStream.Read($buffer, 0, $buffer.Length)
+                $now = [DateTime]::UtcNow
+                if ($readBytes -gt 0) {
+                    $outputStream.Write($buffer, 0, $readBytes)
+                    $downloadedBytes += $readBytes
+                }
+
+                $windowElapsed = ($now - $windowStartAt).TotalSeconds
+                $speedLabel = ''
+                if ($windowElapsed -ge 1.0) {
+                    $speedBps = ($downloadedBytes - $windowStartBytes) / $windowElapsed
+                    if ($speedBps -ge 1MB) { $speedLabel = '{0:N2} MB/s' -f ($speedBps / 1MB) }
+                    elseif ($speedBps -ge 1KB) { $speedLabel = '{0:N1} KB/s' -f ($speedBps / 1KB) }
+                    elseif ($speedBps -gt 0) { $speedLabel = '{0:N0} B/s' -f $speedBps }
+
+                    $stillReading = ($readBytes -gt 0) -and ($totalBytes -lt 0 -or $downloadedBytes -lt $totalBytes)
+                    if ($stillReading -and $MinSpeedBytesPerSec -gt 0 -and $LowSpeedSeconds -gt 0) {
+                        if ($speedBps -lt $MinSpeedBytesPerSec) {
+                            if ($null -eq $lowSpeedSince) {
+                                $lowSpeedSince = $windowStartAt
+                            }
+                            elseif (($now - $lowSpeedSince).TotalSeconds -ge $LowSpeedSeconds) {
+                                throw ('Download too slow ({0} < {1} B/s for {2}s): {3}' -f $speedLabel, $MinSpeedBytesPerSec, $LowSpeedSeconds, $candidateUri)
+                            }
+                        }
+                        else {
+                            $lowSpeedSince = $null
+                        }
+                    }
+
+                    $windowStartAt = $now
+                    $windowStartBytes = $downloadedBytes
+                }
+
+                if ($readBytes -gt 0 -and $totalBytes -gt 0) {
                     $progressPercent = [int](($downloadedBytes * 100) / $totalBytes)
-                    if ($progressPercent -lt 100 -and $progressPercent -ge ($lastProgressPercent + 5)) {
-                        Write-BootstrapDownloadProgress -Label $downloadLabel -Percent $progressPercent -Detail $detail
+                    if ($progressPercent -lt 100 -and ($progressPercent -ge ($lastProgressPercent + 5) -or (($now - $lastProgressAt).TotalSeconds -ge 1.0 -and -not [string]::IsNullOrWhiteSpace($speedLabel)))) {
+                        $lineDetail = if (-not [string]::IsNullOrWhiteSpace($speedLabel)) { '{0} ({1})' -f $detail, $speedLabel } else { $detail }
+                        Write-BootstrapDownloadProgress -Label $downloadLabel -Percent $progressPercent -Detail $lineDetail
                         $lastProgressPercent = $progressPercent
+                        $lastProgressAt = $now
                     }
                 }
-            }
-        } while ($readBytes -gt 0)
+            } while ($readBytes -gt 0)
 
-        if ($totalBytes -ge 0 -and $downloadedBytes -ne $totalBytes) {
-            throw ('Incomplete download: {0}; expected {1} bytes, received {2}.' -f $Uri, $totalBytes, $downloadedBytes)
+            if ($totalBytes -ge 0 -and $downloadedBytes -ne $totalBytes) {
+                throw ('Incomplete download: {0}; expected {1} bytes, received {2}.' -f $candidateUri, $totalBytes, $downloadedBytes)
+            }
+            $outputStream.Dispose()
+            $outputStream = $null
+            Move-Item -LiteralPath $pendingPath -Destination $OutFile -Force
+            Write-BootstrapDownloadProgress -Label $downloadLabel -Percent 100 -Detail $detail -Completed
+            return
         }
-        $outputStream.Dispose()
-        $outputStream = $null
-        Move-Item -LiteralPath $pendingPath -Destination $OutFile -Force
-        Write-BootstrapDownloadProgress -Label $downloadLabel -Percent 100 -Detail $detail -Completed
+        catch {
+            $lastError = $_
+        }
+        finally {
+            if ($outputStream) { $outputStream.Dispose() }
+            if ($inputStream) { $inputStream.Dispose() }
+            if ($response) { $response.Dispose() }
+            if (Test-Path -LiteralPath $pendingPath) { Remove-Item -LiteralPath $pendingPath -Force }
+        }
     }
-    finally {
-        if ($outputStream) { $outputStream.Dispose() }
-        if ($inputStream) { $inputStream.Dispose() }
-        if ($response) { $response.Dispose() }
-        if (Test-Path -LiteralPath $pendingPath) { Remove-Item -LiteralPath $pendingPath -Force }
+
+    if ($null -ne $lastError) {
+        throw $lastError.Exception
     }
+    throw ('Download failed: {0}' -f $Uri)
 }
 
 function Copy-BootstrapDependency {
@@ -3453,7 +3624,7 @@ function ConvertTo-BootstrapNonEmptyStringArray {
 }
 
 function Start-BootstrapDesktop {
-    param([string]$Root, [string]$SourceRoot, [string]$UserHome, [switch]$CheckOnly, [switch]$DryRunOnly, [string]$EntryPath)
+    param([string]$Root, [string]$SourceRoot, [string]$UserHome, [switch]$CheckOnly, [switch]$DryRunOnly, [string]$EntryPath, [string]$NetworkMode = 'auto', [string]$Proxy = '')
 
     # Older frozen launchers save this script as vibe-bootstrap.ps1.
     # The desktop host consumes a complete source directory with a canonical entry name.
@@ -3463,7 +3634,7 @@ function Start-BootstrapDesktop {
     }
 
     Copy-BootstrapDependency -SourceRoot $SourceRoot -DestinationRoot $Root -RelativePath 'scripts/DesktopWorker.ps1' -Refresh:(Test-HttpSourceRoot -SourceRoot $SourceRoot)
-    $releaseAsset = 'IndieArkSetup-0.2.3.exe'
+    $releaseAsset = 'IndieArkSetup-0.2.4.exe'
     $executable = Join-Path $Root ('desktop\bin\' + $releaseAsset)
     if ((Test-HttpSourceRoot -SourceRoot $SourceRoot) -or -not (Test-Path -LiteralPath $executable)) {
         Copy-BootstrapReleaseAsset -Repo $BootstrapAssetsRepo -Tag $BootstrapAssetsTag -DestinationRoot $Root -RelativePath ('desktop/bin/' + $releaseAsset) -AssetName $releaseAsset -Refresh $true
@@ -3473,6 +3644,9 @@ function Start-BootstrapDesktop {
     finally { $stream.Dispose() }
     if ($CheckOnly) { return ([pscustomobject]@{ Mode='gui'; Executable=$executable; UserHome=$UserHome; RequiresElevation=(-not $DryRunOnly -and -not (Test-IsAdministrator)); DryRunOnly=[bool]$DryRunOnly } | ConvertTo-Json -Compress) }
     $arguments = @('--user-home', ('"{0}"' -f $UserHome), '--source-root', ('"{0}"' -f $Root))
+    if (-not [string]::IsNullOrWhiteSpace($NetworkMode) -and $NetworkMode -ne 'auto') { $arguments += @('--network-mode', ('"{0}"' -f $NetworkMode)) }
+    $effectiveDesktopProxy = if (-not [string]::IsNullOrWhiteSpace($Proxy)) { $Proxy } else { Get-BootstrapProxyUrl }
+    if (-not [string]::IsNullOrWhiteSpace($effectiveDesktopProxy) -and $effectiveDesktopProxy -ne 'none') { $arguments += @('--proxy', ('"{0}"' -f $effectiveDesktopProxy)) }
     if ($DryRunOnly) { $arguments += '--dry-run-only' }
     if ($DryRunOnly -or (Test-IsAdministrator)) { Start-Process -FilePath $executable -ArgumentList $arguments -WindowStyle Normal | Out-Null }
     else { Start-Process -FilePath $executable -ArgumentList $arguments -Verb RunAs -WindowStyle Normal | Out-Null }
@@ -3500,6 +3674,8 @@ function Test-BootstrapShouldUseTui {
         'BootstrapSourceRoot',
         'BootstrapAssetsRepo',
         'BootstrapAssetsTag',
+        'NetworkMode',
+        'Proxy',
         'RefreshBootstrapDependencies'
     )
 
@@ -3569,7 +3745,20 @@ $skillBundlePath = Join-Path $root 'downloads\skills.zip'
 
 if ($Gui -and $Tui) { throw 'Choose either -Gui or -Tui.' }
 if ($Gui -or $GuiCheck -or ($shouldUseTui -and -not $Tui)) {
-    Start-BootstrapDesktop -Root $root -SourceRoot $BootstrapSourceRoot -UserHome $effectiveUserHome -CheckOnly:$GuiCheck -DryRunOnly:$DryRun -EntryPath $PSCommandPath
+    $desktopParams = @{
+        Root       = $root
+        SourceRoot = $BootstrapSourceRoot
+        UserHome   = $effectiveUserHome
+        CheckOnly  = $GuiCheck
+        DryRunOnly = $DryRun
+        EntryPath  = $PSCommandPath
+    }
+    $desktopCmd = Get-Command -Name 'Start-BootstrapDesktop' -ErrorAction SilentlyContinue
+    if ($null -ne $desktopCmd -and $desktopCmd.Parameters.ContainsKey('NetworkMode')) {
+        $desktopParams.NetworkMode = $NetworkMode
+        $desktopParams.Proxy = $Proxy
+    }
+    Start-BootstrapDesktop @desktopParams
     return
 }
 
@@ -3707,6 +3896,12 @@ if (-not $DryRun -and -not (Test-IsAdministrator)) {
     if (-not $PSBoundParameters.ContainsKey('UserHomeOverride') -and -not [string]::IsNullOrWhiteSpace($effectiveUserHome)) {
         $PSBoundParameters['UserHomeOverride'] = $effectiveUserHome
     }
+    if (-not $PSBoundParameters.ContainsKey('Proxy') -and $null -ne (Get-Command -Name 'Get-DetectedProxyConfiguration' -ErrorAction SilentlyContinue)) {
+        $detectedBeforeUac = Get-DetectedProxyConfiguration
+        if ($null -ne $detectedBeforeUac -and -not [string]::IsNullOrWhiteSpace($detectedBeforeUac.ProxyUrl)) {
+            $PSBoundParameters['Proxy'] = $detectedBeforeUac.ProxyUrl
+        }
+    }
 
     $relaunchArgs = @(ConvertTo-ArgumentTokens -BoundParameters $PSBoundParameters)
     $argumentList = New-Object System.Collections.Generic.List[string]
@@ -3737,6 +3932,9 @@ if (-not $DryRun -and -not (Test-IsAdministrator)) {
 }
 
 $selectedApps = @()
+if ($null -ne (Get-Command -Name 'Initialize-InstallerNetwork' -ErrorAction SilentlyContinue)) {
+    [void](Initialize-InstallerNetwork -Mode $NetworkMode -Proxy $Proxy -SkipProbe:$DryRun)
+}
 if (-not $SkipApps) {
     Write-BootstrapSection `
         -Title (ConvertFrom-BootstrapUtf8Base64String -Value '5q2l6aqk5LqM77ya5bqU55So5a6J6KOF') `

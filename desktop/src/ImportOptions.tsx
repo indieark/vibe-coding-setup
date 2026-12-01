@@ -8,6 +8,8 @@ export type ImportPolicy = {
   launchSkillsManager: boolean;
   replacementConfirmed: boolean;
   providerMode: "reuse" | "import";
+  networkMode: "auto" | "mirror" | "direct";
+  proxy: string;
 };
 export const defaultPolicy: ImportPolicy = {
   orphanPolicy: "preserve",
@@ -17,6 +19,8 @@ export const defaultPolicy: ImportPolicy = {
   launchSkillsManager: false,
   replacementConfirmed: false,
   providerMode: "reuse",
+  networkMode: "auto",
+  proxy: "",
 };
 function Choices({
   label,

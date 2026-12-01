@@ -43,6 +43,8 @@ struct Plan {
 struct Engine {
     root: PathBuf,
     home: String,
+    network_mode: String,
+    proxy: String,
     dry_run_only: bool,
     busy: Arc<AtomicBool>,
     stop: Mutex<Option<PathBuf>>,
@@ -74,6 +76,16 @@ fn prepare() -> Result<Engine, String> {
         .find(|a| a[0] == "--user-home")
         .map(|a| a[1].clone())
         .unwrap_or_else(|| std::env::var("USERPROFILE").unwrap_or_default());
+    let network_mode = args
+        .windows(2)
+        .find(|a| a[0] == "--network-mode")
+        .map(|a| a[1].clone())
+        .unwrap_or_default();
+    let proxy = args
+        .windows(2)
+        .find(|a| a[0] == "--proxy")
+        .map(|a| a[1].clone())
+        .unwrap_or_default();
     let source = args
         .windows(2)
         .find(|a| a[0] == "--source-root")
@@ -106,6 +118,8 @@ fn prepare() -> Result<Engine, String> {
     Ok(Engine {
         root,
         home,
+        network_mode,
+        proxy,
         dry_run_only: args.iter().any(|arg| arg == "--dry-run-only"),
         busy: Arc::new(AtomicBool::new(false)),
         stop: Mutex::new(None),
@@ -116,6 +130,8 @@ fn prepare() -> Result<Engine, String> {
 fn worker(
     root: &PathBuf,
     home: &str,
+    network_mode: &str,
+    proxy: &str,
     plan: &Plan,
     stop: &PathBuf,
     mut emit: impl FnMut(Value),
@@ -132,10 +148,16 @@ fn worker(
     .arg(root.join("scripts/DesktopWorker.ps1"))
     .arg("-StopPath")
     .arg(stop)
-    .env("VIBE_CODING_USER_HOME", home)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    .env("VIBE_CODING_USER_HOME", home);
+    if !network_mode.is_empty() {
+        cmd.env("VIBE_CODING_NETWORK_MODE", network_mode);
+    }
+    if !proxy.is_empty() {
+        cmd.env("VIBE_CODING_PROXY", proxy);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     let mut child = cmd
@@ -218,10 +240,12 @@ fn empty_plan(mode: &str) -> Plan {
 async fn get_catalog(engine: State<'_, Engine>) -> Result<Value, String> {
     let root = engine.root.clone();
     let home = engine.home.clone();
+    let network_mode = engine.network_mode.clone();
+    let proxy = engine.proxy.clone();
     let dry_run_only = engine.dry_run_only;
     tauri::async_runtime::spawn_blocking(move || {
         let mut catalog = None;
-        worker(&root, &home, &empty_plan("describe"), &root.join("describe.stop"), |event| { if event["type"] == "catalog" {catalog=Some(event);} })?;
+        worker(&root, &home, &network_mode, &proxy, &empty_plan("describe"), &root.join("describe.stop"), |event| { if event["type"] == "catalog" {catalog=Some(event);} })?;
         let mut catalog = catalog.ok_or("Catalog unavailable")?;
         if catalog["protocolVersion"] != 2 { return Err("Installer worker protocol is incompatible. Update the desktop program and restart.".into()); }
         catalog["dryRunOnly"] = json!(dry_run_only);
@@ -230,9 +254,44 @@ async fn get_catalog(engine: State<'_, Engine>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn check_network(
+    engine: State<'_, Engine>,
+    mode: String,
+    proxy: String,
+) -> Result<Value, String> {
+    let root = engine.root.clone();
+    let home = engine.home.clone();
+    let default_mode = engine.network_mode.clone();
+    let default_proxy = engine.proxy.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut plan = empty_plan("network-check");
+        plan.options = json!({"networkMode": mode, "proxy": proxy});
+        let mut state = None;
+        worker(
+            &root,
+            &home,
+            &default_mode,
+            &default_proxy,
+            &plan,
+            &root.join("network-check.stop"),
+            |event| {
+                if event["type"] == "catalog" {
+                    state = Some(event["network"].clone());
+                }
+            },
+        )?;
+        state.ok_or("Network state unavailable".into())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn get_provider(engine: State<'_, Engine>, name: String) -> Result<Value, String> {
     let root = engine.root.clone();
     let home = engine.home.clone();
+    let network_mode = engine.network_mode.clone();
+    let proxy = engine.proxy.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut plan = empty_plan("provider-check");
         plan.provider = json!({"name":name});
@@ -240,6 +299,8 @@ async fn get_provider(engine: State<'_, Engine>, name: String) -> Result<Value, 
         worker(
             &root,
             &home,
+            &network_mode,
+            &proxy,
             &plan,
             &root.join("provider-check.stop"),
             |event| {
@@ -278,13 +339,15 @@ fn start_run(
     let id = plan.run_id.clone();
     let root = engine.root.clone();
     let home = engine.home.clone();
+    let network_mode = engine.network_mode.clone();
+    let proxy = engine.proxy.clone();
     let busy = engine.busy.clone();
     let report = engine.report.clone();
     let stop = root.join(format!("{}.stop", plan.run_id));
     *engine.stop.lock().map_err(|_| "State unavailable")? = Some(stop.clone());
     report.lock().map_err(|_| "Report unavailable")?.clear();
     std::thread::spawn(move || {
-        let outcome = worker(&root, &home, &plan, &stop, |event| {
+        let outcome = worker(&root, &home, &network_mode, &proxy, &plan, &stop, |event| {
             if let Ok(mut lines) = report.lock() {
                 if lines.len() < 10000 {
                     lines.push(event.clone());
@@ -337,6 +400,8 @@ fn smoke(engine: &Engine, path: &str) -> Result<(), String> {
     worker(
         &engine.root,
         &engine.home,
+        &engine.network_mode,
+        &engine.proxy,
         &empty_plan("describe"),
         &engine.root.join("smoke.stop"),
         |e| events.push(e),
@@ -345,6 +410,8 @@ fn smoke(engine: &Engine, path: &str) -> Result<(), String> {
         worker(
             &engine.root,
             &engine.home,
+            &engine.network_mode,
+            &engine.proxy,
             &empty_plan("extensions"),
             &engine.root.join("smoke.stop"),
             |e| events.push(e),
@@ -378,6 +445,8 @@ fn smoke(engine: &Engine, path: &str) -> Result<(), String> {
     worker(
         &engine.root,
         &engine.home,
+        &engine.network_mode,
+        &engine.proxy,
         &plan,
         &engine.root.join("smoke.stop"),
         |e| events.push(e),
@@ -412,6 +481,7 @@ fn main() {
         .manage(engine)
         .invoke_handler(tauri::generate_handler![
             get_catalog,
+            check_network,
             get_provider,
             start_run,
             stop_after_current,
