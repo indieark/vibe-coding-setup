@@ -228,8 +228,8 @@
       "fallback": {
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
-        "releaseAsset": "CC-Switch-v4.0.49-Windows.msi",
-        "sha256": "35c4c1c09565fc1af77ef50099b6abe69309917b588f055863f06b45a6d1e2db",
+        "releaseAsset": "CC-Switch-v4.0.50-Windows.msi",
+        "sha256": "e279352525ca505623c1679c066b182d0132375da4228f52bddcf698ecc92b36",
         "installerType": "msi",
         "silentArgs": []
       }
