@@ -31,7 +31,12 @@ $definition = (Get-Content -Raw -Encoding UTF8 (Join-Path $root 'manifest/apps.j
     Where-Object key -eq 'python' | Select-Object -First 1
 Assert-Equal $definition.wingetId 'Python.Python.3.14' 'Python package branch'
 Assert-Equal $definition.minimumVersion '3.14.10' 'Python security floor'
-Assert-Equal $definition.fallback.releaseAsset 'python-3.14.10-amd64.exe' 'Python fallback package'
+# The scheduled refresh bumps the mirrored patch release, so check shape and floor instead of an exact name.
+$fallbackMatch = [regex]::Match([string]$definition.fallback.releaseAsset, '^python-(?<version>3\.14\.\d+)-amd64\.exe$')
+Assert-Equal $fallbackMatch.Success $true 'Python fallback package name'
+Assert-Equal ([version]$fallbackMatch.Groups['version'].Value -ge [version]$definition.minimumVersion) $true 'Python fallback package meets security floor'
+# Scenario fixtures below assume the floor release is mirrored.
+$definition.fallback.releaseAsset = 'python-3.14.10-amd64.exe'
 
 # Exercise detection and install decisions with isolated command outputs, without changing runtimes.
 $pyOutput = 'Python 3.14.10'; $pythonOutput = 'Python 3.13.17'; $pyMissing = $false
