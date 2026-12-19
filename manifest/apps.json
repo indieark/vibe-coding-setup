@@ -164,8 +164,8 @@
       "fallback": {
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
-        "releaseAsset": "VSCodeUserSetup-x64-1.151.0.exe",
-        "sha256": "591833abd37e16767e97630dcd8a3d4695736b0ab813813864553e3c988ecc45",
+        "releaseAsset": "VSCodeUserSetup-x64-1.151.1.exe",
+        "sha256": "d83d74ea0a886445c3860b73c7d4ca2ee8c346e89540f0419b4e122f9bb8f4da",
         "installerType": "exe",
         "silentArgs": [
           "/VERYSILENT",
@@ -228,8 +228,8 @@
       "fallback": {
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
-        "releaseAsset": "CC-Switch-v4.0.57-Windows.msi",
-        "sha256": "70c556db6d35ffac29031a315a16e11cfeb716441bb07364107b72c2006b3d10",
+        "releaseAsset": "CC-Switch-v4.0.58-Windows.msi",
+        "sha256": "f4cbbee09bf48c20b96eb54e7b242f1749d99e14a67d1929cc84ae9c58b2c3a2",
         "installerType": "msi",
         "silentArgs": []
       }
