@@ -228,8 +228,8 @@
       "fallback": {
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
-        "releaseAsset": "CC-Switch-v4.0.61-Windows.msi",
-        "sha256": "be9736963d38f30485d0cab89f48337f21ac9ebd6ebcd7f61929116d6125f854",
+        "releaseAsset": "CC-Switch-v4.0.62-Windows.msi",
+        "sha256": "a3804478d94d75630acefd20261337129f819e89ed9886d0582ff2080d11ae8c",
         "installerType": "msi",
         "silentArgs": []
       }
@@ -250,8 +250,8 @@
       "fallback": {
         "releaseRepo": "indieark/vibe-coding-setup",
         "releaseTag": "bootstrap-assets",
-        "releaseAsset": "skills-manager_1.49.0_x64_en-US.msi",
-        "sha256": "31092a9274622393dab9dc7e957835f37fe8880bdc82c81ec6edd8d4f22618b0",
+        "releaseAsset": "skills-manager_1.51.0_x64_en-US.msi",
+        "sha256": "284f6080dcf355fe2c0a8103ffd523d8a09ae47abc07dbb7e39796b1e93f38e4",
         "installerType": "msi",
         "silentArgs": []
       }
